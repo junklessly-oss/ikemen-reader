@@ -199,10 +199,12 @@ GUIDE = {
             "- Theme: Dark, Light, or Custom, where you choose every colour yourself.",
             "§- Saved Themes (in Custom, at the top): press the big + to save your current look (colours, library "
             "background and fonts) under a name. Click a saved theme to try it, then Save to keep it; right-click one to "
-            "rename or delete it. Saved themes are shared with the other device, fonts you added included.",
+            "rename or delete it. Drag themes to rearrange them. Saving under a name already in use asks whether to replace "
+            "that theme. Saved themes are shared with the other device, fonts you added included.",
             "¤- Saved Themes (in Custom, at the top): press the big + to save your current look (colours, library "
             "background and fonts) under a name. Click a saved theme to try it, then Save to keep it; right-click one to "
-            "rename or delete it.",
+            "rename or delete it. Drag themes to rearrange them. Saving under a name already in use asks whether to replace "
+            "that theme.",
             "- Updates: when a new version of Ikemen Reader is out, you're asked whether to update when Ikemen "
             "Reader opens. With Install Updates Automatically ticked, it downloads by itself and offers Restart Now "
             "(otherwise it's installed when you close Ikemen Reader). Updates never touch your library, saves or "
@@ -342,9 +344,11 @@ GUIDE = {
             "- テーマ：ダーク、ライト、またはすべての色を自分で選べるカスタムから選べます。",
             "§- 保存したテーマ（カスタムの上部）：大きな＋を押すと、現在の見た目（色・ライブラリの背景・フォント）を名前を付けて保存できます。"
             "保存したテーマをクリックすると試せて、「保存」で確定します。右クリックで名前の変更や削除ができます。"
+            "ドラッグで並べ替えられます。同じ名前で保存すると、そのテーマを置き換えるか確認します。"
             "保存したテーマは、追加したフォントも含めて、もう一方の端末にも共有されます。",
             "¤- 保存したテーマ（カスタムの上部）：大きな＋を押すと、現在の見た目（色・ライブラリの背景・フォント）を名前を付けて保存できます。"
-            "保存したテーマをクリックすると試せて、「保存」で確定します。右クリックで名前の変更や削除ができます。",
+            "保存したテーマをクリックすると試せて、「保存」で確定します。右クリックで名前の変更や削除ができます。"
+            "ドラッグで並べ替えられます。同じ名前で保存すると、そのテーマを置き換えるか確認します。",
             "- アップデート：イケメンリーダーの新しいバージョンが出ると、起動時にアップデートするか尋ねます。「アップデートを自動でインストール」をオンにすると、"
             "自動でダウンロードして「今すぐ再起動」を提案します（再起動しない場合は、イケメンリーダーを閉じたときにインストールされます）。"
             "アップデートでライブラリ・セーブ・設定が変わることはなく、ゲームの実行中に行われることもありません。"

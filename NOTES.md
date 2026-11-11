@@ -1294,6 +1294,9 @@ before changing it.
   bookmarks / lights / hover text at small sizes); live preview must scale existing pictures while dragging and
   re-decode on release. Open questions for the owner: Settings slider and/or Ctrl+wheel; per device (lean) or shared;
   smallest ~60 %.
+  2026-11-11 (owner asked again, kept in the pile): suggested plan = ~5 fixed steps (60-100 %) so covers stay sharp,
+  Ctrl+wheel over the library (covers glide to new places) + a Display setting, per device; test scroll/drag at every
+  step + the laptop. ~half a day.
 - DONE in 2.0.6 (2026-10-26, taskicon.py; see the 2026-10-26 notes at the end - the RelaunchIconResource part was
   replaced by a folder watcher): Themed icon on a PINNED taskbar button (owner, 2026-10-19): the window icon already follows the theme (Light swap +
   Custom edits; restyle_all / MainWindow.restyle -> app_icon()), and an unpinned taskbar button shows it (owner
@@ -1770,3 +1773,25 @@ before changing it.
   slider / Remove Cover: greyed (disabled), not hidden - a hole between buttons looked broken; QSlider :disabled style
   added. Checked off-screen with the real fonts (EN + JA): nothing moves. Left as is on purpose: Solo Device rows,
   Library Background sliders, language switch.
+
+## 3.0.0 (2026-11-11, owner)
+- Eight saved themes made for the owner by writing themes.json directly (themes.add; backups in
+  ..\save-backups\themes.json.before-*): Creme, Pastel Blue, Pastel Green, Lavender, Mocha, Burgundy, Fuchsia, Chrome (owner renamed /
+  added pictures to several). Contrast checked against the editor's warning pairs before adding.
+- Saved Themes: drag to rearrange (ThemeGrid: press + startDragDistance -> lifted card x1.04 + shadow follows the mouse,
+  dashed slot, others glide 0.18 s, edge-scroll, Esc cancels via EscWatcher, the + never moves). Order = "order" per
+  theme entry (older versions keep it when rewriting the list); unplaced themes after, by saved_at; themes.reorder.
+- Same name on Save Current Theme -> "Replace Theme?" Cancel | Keep Both | Replace (themes.replace: keeps name, place,
+  saved_at; new picture file name, old one removed only after the list points at the new one). Asked from
+  NameDialog(check=...) WHILE the name box is open: opened the moment it closed, the pop-up showed WHITE (whole window)
+  for a frame - the cloak-until-painted trick (PopupsToFront) didn't cover a window closing at the same instant.
+  Cancel returns to the name box. Name box centred over the cards (scroll bar room made it look off-centre); the
+  Replace pop-up centred on the theme window (message(over=...)): centred on the name box it looked "stilted" (owner).
+- Library Background opacity jitter: the slider used the soft live copy and swapped to the sharp one after each 150 ms
+  pause (+ framed a hair apart) -> opacity now always sharp (~1.2 ms a step); live copy uses toAlignedRect like sharp.
+- Background / cover pickers open where the last picture came from (pick_picture,
+  %APPDATA%\IkemenReader\last_folders.json, per device; shared by both pickers). Other pickers unchanged (offered).
+- Cover size slider: kept in the idea pile with a plan (see Ideas). Laptop grid: columns follow window width (~188 px
+  each), covers stretch to fill - I wrongly said the laptop screen was 1200x833 (that's the window); asked the owner
+  what they see there (no answer yet).
+

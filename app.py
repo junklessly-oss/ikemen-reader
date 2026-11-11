@@ -93,7 +93,7 @@ def _reverse(hex_colour: str) -> str:
 # light mode: every grey mirrored, so the same contrasts and "vibe", just reversed
 LIGHT = {k: _reverse(v) for k, v in DARK.items()}
 LIGHT["danger"] = "#B5413E"                      # a red that reads on light grey
-APP_VERSION = "2.0.9"
+APP_VERSION = "3.0.0"
 BASE_LIGHTS = {"green": "#6FBF73", "blue": "#6FA8DC", "amber": "#E0B252", "red": "#E0605B", "grey": "#8C8C8C",
                "lavender": "#A98BD9", "yellow": "#E6D95A"}    # (yellow: a pale lemon, kept clear of the golden amber)
 # folder lights: one slice per colour inside, most important first (clockwise from 12 o'clock)
@@ -339,6 +339,7 @@ class Backdrop(QWidget):
         pm, scale = work
         r, _, _ = crop_rect(img.width(), img.height(), BACKGROUND["zoom"], BACKGROUND["x"], BACKGROUND["y"],
                             aspect=area.width() / area.height())
+        r = QRectF(r.toAlignedRect())                 # (the same part of the picture as the sharp version)
         src = QRectF(r.x() * scale, r.y() * scale, r.width() * scale, r.height() * scale)
         p.save()
         p.setClipRect(target)
@@ -2165,7 +2166,7 @@ _BACK_KEYS = ("cancel", "no", "later")          # "don't do it" buttons: always 
 
 
 def message(parent, text: str, title: str = "", buttons=(("ok", "OK"),), icon=None, dismiss: str = "",
-            rich: bool = False, done_when: Optional[Callable[[], bool]] = None) -> str:
+            rich: bool = False, done_when: Optional[Callable[[], bool]] = None, over: Optional[QWidget] = None) -> str:
     """A message with our own (translated) buttons. Returns the chosen key; closing the window counts
     as the last button. (Our own dialog rather than QMessageBox, which measures its text before our
     font is applied and then cuts it off instead of wrapping it.) done_when: checked a few times a second -
@@ -2220,6 +2221,10 @@ def message(parent, text: str, title: str = "", buttons=(("ok", "OK"),), icon=No
                 d.accept()
         watch.timeout.connect(check)
         watch.start()
+    if over is not None:                      # centred on this window instead of its parent
+        d.winId()
+        f, c = d.frameGeometry(), over.frameGeometry().center()
+        d.move(c.x() - f.width() // 2, c.y() - f.height() // 2)
     # (deleted once answered: kept, every pop-up was restyled on each theme change - 27 ms each on the laptop - and
     # done_when's check went on every 0.4 s for the rest of the session; found 2026-10-25)
     run_once(d)
@@ -2231,12 +2236,13 @@ def ask_yes_no(parent, text: str, yes: str, no: str, title: str = "") -> bool:
     return message(parent, text, title, buttons=[("yes", yes), ("no", no)], dismiss="no") == "yes"
 
 
-def heading_message(parent, heading: str, body: str, buttons, dismiss: str = "") -> str:
+def heading_message(parent, heading: str, body: str, buttons, dismiss: str = "",
+                    over: Optional[QWidget] = None) -> str:
     """A message with a bold heading above the text."""
     import html
     text = (f'<span style="font-size:13pt; font-weight:600">{html.escape(heading)}</span><br><br>'
             + html.escape(body).replace("\n", "<br>"))
-    return message(parent, text, title=heading, buttons=buttons, dismiss=dismiss, rich=True)
+    return message(parent, text, title=heading, buttons=buttons, dismiss=dismiss, rich=True, over=over)
 
 
 def report_failure(parent, e: Exception) -> None:
@@ -5500,6 +5506,36 @@ def pick_file(parent, caption: str, path: str = "", filter: str = "") -> str:
     return url.toLocalFile() if url.isValid() else ""
 
 
+LAST_FOLDERS = "last_folders.json"     # per device, in %APPDATA%\IkemenReader: where each kind of picker was last used
+
+
+def _last_folders() -> dict:
+    import json
+    try:
+        data = json.loads((default_app_dir() / LAST_FOLDERS).read_text("utf-8"))
+        return data if isinstance(data, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def pick_picture(parent, caption: str) -> str:
+    """A picture (library background or cover): opens in the folder the last picture came from (owner, 2026-11-11 -
+    backgrounds and covers share it), This PC the first time. Only this computer remembers it."""
+    last = _last_folders().get("pictures")
+    f = pick_file(parent, caption, last if isinstance(last, str) and Path(last).is_absolute() else "",
+                  tr("file.images"))
+    if f:
+        import json
+        folders = _last_folders()
+        folders["pictures"] = str(Path(f).parent)
+        try:
+            from library import _atomic_write
+            _atomic_write(default_app_dir() / LAST_FOLDERS, json.dumps(folders, ensure_ascii=False))
+        except OSError:
+            pass                                    # (only a convenience)
+    return f
+
+
 def pick_files(parent, caption: str, filter: str = "") -> list[str]:
     with PickerAppearsDrawn():
         urls, _ = QFileDialog.getOpenFileUrls(parent, caption, browse_start(), filter, supportedSchemes=["file"])
@@ -7416,6 +7452,9 @@ class ThemeGrid(QWidget):
     font, its name underneath, and the big + (save the current look) last. One widget draws them all: as separate
     widgets, every live preview step re-styled each of them (40 themes: 245 ms a step instead of 65)."""
     CARD_H, NAME, GAP, COLUMNS = 150, 26, 12, 2
+    GLIDE_S = 0.18                                 # cards slide to their new places (drag to rearrange)
+    LIFT = 1.04                                    # the card being dragged grows a little
+    EDGE, EDGE_SPEED = 36, 14                      # near the list's top / bottom edge while dragging: scroll (px a frame)
 
     def __init__(self, dialog: "ThemeDialog"):
         super().__init__()
@@ -7425,9 +7464,20 @@ class ThemeGrid(QWidget):
         self.hovered = -1                          # the card under the mouse (index; len(items) = the +)
         self._pics: dict = {}                      # theme id -> its background cropped to the drawing's size
         self._look: dict = {}                      # theme id -> (colours, crop, font family)
+        self._press: Optional[tuple] = None        # (position, index) of a left press that may become a drag
+        self._drag: Optional[dict] = None          # while dragging: the theme id, grab offset, order before
+        self._glide: dict = {}                     # theme id -> (offset it slides back from, start time)
+        self._esc: Optional[EscWatcher] = None
+        self._timer = QTimer(self, timerType=Qt.PreciseTimer, interval=16)
+        self._timer.timeout.connect(self._step)
         self.setMouseTracking(True)
 
     def set_items(self, items: list) -> None:
+        if self._drag is not None:                 # (a reload landed mid-drag: its order wins)
+            self._end_drag(commit=False)
+        self._press = None
+        ids = {it["theme"]["id"] for it in items}
+        self._glide = {k: v for k, v in self._glide.items() if k in ids}   # (a dropped card keeps sliding home)
         self.items = items
         self._look = {it["theme"]["id"]: (theme_colors("custom", _colour_map(it["theme"].get("colors"))),
                                           theme_crop(it["theme"]), self.dialog._theme_font(it, i18n.language()))
@@ -7458,31 +7508,180 @@ class ThemeGrid(QWidget):
             self.setCursor(Qt.PointingHandCursor if i >= 0 else Qt.ArrowCursor)
             self.setToolTip(tr("themes.add_tip") if i == len(self.items) else "")
 
+    def mousePressEvent(self, e) -> None:
+        i = self._index_at(e.position())
+        self._press = (e.position(), i) if e.button() == Qt.LeftButton and i >= 0 else None
+
     def mouseMoveEvent(self, e) -> None:
+        if self._drag is not None:
+            self._drag["pos"] = e.position()
+            self._follow()
+            return
+        if (self._press is not None and e.buttons() & Qt.LeftButton and 0 <= self._press[1] < len(self.items)
+                and not self.dialog._saved_busy
+                and (e.position() - self._press[0]).manhattanLength() >= QApplication.startDragDistance()):
+            self._start_drag(self._press[1], e.position())
+            return
         self._set_hovered(self._index_at(e.position()))
 
     def leaveEvent(self, e) -> None:
-        self._set_hovered(-1)
+        if self._drag is None:
+            self._set_hovered(-1)
 
     def mouseReleaseEvent(self, e) -> None:
+        if e.button() != Qt.LeftButton:
+            return
+        press, self._press = self._press, None
+        if self._drag is not None:
+            self._end_drag(commit=True)
+            return
         i = self._index_at(e.position())
-        if e.button() == Qt.LeftButton and i >= 0:
+        if press is not None and i == press[1]:
             self.dialog._card_clicked(i)
 
     def contextMenuEvent(self, e) -> None:
         i = self._index_at(e.pos())
-        if 0 <= i < len(self.items):
+        if self._drag is None and 0 <= i < len(self.items):
             self.dialog._card_menu(self.items[i], e.globalPos())
+
+    # ---- drag to rearrange (like the library: the card follows the mouse, the others make room; Esc cancels)
+    def _start_drag(self, i: int, pos: QPointF) -> None:
+        card = self.card_rect(i)
+        self._drag = {"id": self.items[i]["theme"]["id"], "grab": pos - card.topLeft(), "pos": pos,
+                      "before": self._ids()}
+        self._set_hovered(-1)
+        QApplication.setOverrideCursor(Qt.ClosedHandCursor)
+        self._esc = EscWatcher(lambda: self._end_drag(commit=False))
+        QApplication.instance().installEventFilter(self._esc)
+        self._timer.start()
+        self.update()
+
+    def _ids(self) -> list:
+        return [it["theme"]["id"] for it in self.items]
+
+    def _offset(self, tid: str, now: float) -> QPointF:
+        g = self._glide.get(tid)
+        if g is None:
+            return QPointF()
+        t = (now - g[1]) / self.GLIDE_S
+        if t >= 1:
+            del self._glide[tid]
+            return QPointF()
+        return g[0] * (1 - t) ** 3                       # (quick start, gentle stop)
+
+    def _move_items(self, new_ids: list) -> None:
+        """Rearrange, every card sliding from where it is drawn now to its new place."""
+        now = time.perf_counter()
+        old = {tid: self.card_rect(i).topLeft() + self._offset(tid, now) for i, tid in enumerate(self._ids())}
+        by_id = {it["theme"]["id"]: it for it in self.items}
+        self.items = [by_id[tid] for tid in new_ids]
+        for i, tid in enumerate(new_ids):
+            start = old[tid] - self.card_rect(i).topLeft()
+            if start.manhattanLength() > 0.5:
+                self._glide[tid] = (start, now)
+        self._timer.start()
+        self.update()
+
+    def _follow(self) -> None:
+        """The dragged card's place: the card slot nearest its centre (never after the +)."""
+        d = self._drag
+        centre = d["pos"] - d["grab"] + QPointF(self.card_rect(0).width() / 2, self.CARD_H / 2)
+        best = min(range(len(self.items)), key=lambda k: (self.card_rect(k).center() - centre).manhattanLength())
+        ids = self._ids()
+        if ids.index(d["id"]) != best:
+            ids.remove(d["id"])
+            ids.insert(best, d["id"])
+            self._move_items(ids)
+        self.update()
+
+    def _step(self) -> None:
+        if self._drag is not None:                       # near the top / bottom edge: scroll the list
+            area = self.dialog.saved_scroll
+            vp = area.viewport()
+            y = vp.mapFromGlobal(QCursor.pos()).y()
+            bar = area.verticalScrollBar()
+            step = -self.EDGE_SPEED if y < self.EDGE else self.EDGE_SPEED if y > vp.height() - self.EDGE else 0
+            value = max(bar.minimum(), min(bar.maximum(), bar.value() + step))
+            if value != bar.value():
+                bar.setValue(value)
+                self._drag["pos"] = QPointF(self.mapFromGlobal(QCursor.pos()))
+                self._follow()
+        now = time.perf_counter()
+        for tid in list(self._glide):
+            self._offset(tid, now)                       # (drops the finished ones)
+        if self._drag is None and not self._glide:
+            self._timer.stop()
+        self.update()
+
+    def _end_drag(self, commit: bool) -> None:
+        d, self._drag = self._drag, None
+        if d is None:
+            return
+        QApplication.restoreOverrideCursor()
+        if self._esc is not None:
+            QApplication.instance().removeEventFilter(self._esc)
+            self._esc = None
+        ids = self._ids()
+        if d["id"] in ids:                               # the dropped card slides from the mouse into its place
+            i = ids.index(d["id"])
+            self._glide[d["id"]] = (d["pos"] - d["grab"] - self.card_rect(i).topLeft(), time.perf_counter())
+        if ids != d["before"]:
+            if commit:
+                self.dialog._reorder(ids)
+            else:                                        # (Esc: every card slides back)
+                self._move_items([tid for tid in d["before"] if tid in ids])
+        self._timer.start()
+        if self.underMouse():
+            self._set_hovered(self._index_at(self.mapFromGlobal(QCursor.pos())))
+        self.update()
 
     def paintEvent(self, e) -> None:
         p = QPainter(self)
         p.setRenderHint(QPainter.Antialiasing)
         p.setRenderHint(QPainter.TextAntialiasing)
+        now = time.perf_counter()
+        dragged = self._drag["id"] if self._drag is not None else None
+        area = QRectF(e.rect()).adjusted(-8, -8, 8, 8)
+        late = []                                        # cards sliding from far away: drawn over the others
         for i in range(len(self.items) + 1):
             card = self.card_rect(i)
-            if card.intersects(QRectF(e.rect()).adjusted(-2, -2, 2, 2)):
+            if i < len(self.items):
+                tid = self.items[i]["theme"]["id"]
+                if tid == dragged:
+                    self._paint_slot(p, card)
+                    continue
+                off = self._offset(tid, now)
+                card = card.translated(off)
+                if off.manhattanLength() > self.CARD_H / 2:
+                    late.append((i, card))
+                    continue
+            if card.intersects(area):
                 self._paint_card(p, i, card)
+        for i, card in late:
+            self._paint_card(p, i, card)
+        if dragged is not None:
+            d = self._drag
+            card = QRectF(d["pos"] - d["grab"], self.card_rect(0).size())
+            p.save()
+            c = card.center()
+            p.translate(c)
+            p.scale(self.LIFT, self.LIFT)
+            p.translate(-c)
+            p.setPen(Qt.NoPen)                           # a soft shadow under the lifted card
+            p.setBrush(QColor(0, 0, 0, 10))
+            body = QRectF(card.left() + 1, card.top() + 1, card.width() - 2, card.height() - self.NAME - 2)
+            for k in range(6):
+                p.drawRoundedRect(body.adjusted(-k, -k + 3, k, k + 3), 8 + k, 8 + k)
+            self._paint_card(p, self._ids().index(d["id"]), card)
+            p.restore()
         p.end()
+
+    def _paint_slot(self, p: QPainter, card: QRectF) -> None:
+        """Where the dragged card will land: a faint dashed outline."""
+        r = QRectF(card.left() + 1, card.top() + 1, card.width() - 2, card.height() - self.NAME - 2)
+        p.setPen(QPen(QColor(COLORS["border"]), 1.5, Qt.DashLine))
+        p.setBrush(Qt.NoBrush)
+        p.drawRoundedRect(r, 8, 8)
 
     def _paint_card(self, p: QPainter, i: int, card: QRectF) -> None:
         r = QRectF(card.left() + 1, card.top() + 1, card.width() - 2, card.height() - self.NAME - 2)
@@ -7941,12 +8140,30 @@ class ThemeDialog(TaskOwner, QDialog):
                 _bg_source[bg[0]] = img
             apply_background(*bg)
 
-    def _ask_name(self, title: str, name: str = "") -> str:
-        d = NameDialog(title, name, self, label=tr("themes.name"))
+    def _ask_name(self, title: str, name: str = "", check: Optional[Callable[[str], bool]] = None) -> str:
+        d = NameDialog(title, name, self, label=tr("themes.name"), check=check)
+        if self.grid is not None and self.grid.isVisible():
+            # centred over the theme cards, not the window: the scroll bar's room on the right put it off-centre
+            # (owner, 2026-11-11). Its own pop-ups (Replace Theme?) centre on it, so they follow.
+            d.adjustSize()
+            d.winId()                                  # (its frame known: centred as a whole, title bar included)
+            f = d.frameGeometry()
+            x = self.grid.mapToGlobal(QPoint(self.grid.width() // 2, 0)).x() - f.width() // 2
+            y = self.frameGeometry().center().y() - f.height() // 2
+            d.move(x, y)
         try:
             return d.name() if d.exec() else ""
         finally:
             discard(d)
+
+    def _reorder(self, ids: list) -> None:
+        """Saved Themes rearranged by dragging: shown at once, written in the background (shared by both devices)."""
+        if self._saved_busy or not self.saved:
+            return
+        by_id = {it["theme"]["id"]: it for it in self.saved}
+        self.saved = [by_id[t] for t in ids if t in by_id] + [it for it in self.saved if it["theme"]["id"] not in ids]
+        root = self.root
+        self._change_saved(lambda: themes.reorder(root, ids))
 
     def _change_saved(self, change: Callable[[], None], after: Callable[[], None] = lambda: None) -> None:
         """Save / rename / delete in the background, then load the list again (the other device may have changed it
@@ -7972,15 +8189,43 @@ class ThemeDialog(TaskOwner, QDialog):
     def _save_current(self) -> None:
         if self._saved_busy or self.saved is None:
             return
-        name = self._ask_name(tr("themes.save_title"))
-        if not name:
+        # a name already in use (capitals aside): Replace it (keeps its place), Keep Both, or Cancel = back to the name
+        # (owner, 2026-11-11). Asked over the name box, while it's still open.
+        target: dict = {"id": None}
+
+        def check(name: str) -> bool:
+            same = next((it["theme"] for it in self.saved
+                         if str(it["theme"].get("name", "")).strip().casefold() == name.strip().casefold()), None)
+            if same is None:
+                return True
+            box = QApplication.activeModalWidget() or self
+            choice = heading_message(box, tr("themes.replace_title"),
+                                     tr("themes.replace_body", name=same.get("name", "")),
+                                     [("replace", tr("themes.replace")), ("both", tr("themes.keep_both")),
+                                      ("cancel", tr("game.cancel"))], dismiss="cancel",
+                                     over=self)          # (opens over the name box, centred on this window: owner)
+            target["id"] = same["id"] if choice == "replace" else None
+            return choice != "cancel"
+        name = self._ask_name(tr("themes.save_title"), check=check)
+        if not name or self._saved_busy:
             return
+        same = target["id"]
         b = BACKGROUND
         bg = (b["path"], b["opacity"], b["zoom"], b["x"], b["y"]) if b["path"] else None
         root, colors, fonts, files = self.root, dict(self.colors), dict(FONT_CHOICE), dict(FONT_FILES)
+        if same is not None:
+            tid = same
+            self._change_saved(lambda: themes.replace(root, tid, colors, fonts["en"], fonts["ja"], bg, files),
+                               lambda: self._mark_chosen(tid))
+            return
         bar = self.saved_scroll.verticalScrollBar()
         self._change_saved(lambda: themes.add(root, name, colors, fonts["en"], fonts["ja"], bg, files),
                            lambda: QTimer.singleShot(0, bar, lambda: bar.setValue(bar.maximum())))   # (the new one: last)
+
+    def _mark_chosen(self, tid: str) -> None:
+        """A replaced theme now IS the current look: shown as the one picked."""
+        self.grid.chosen = tid
+        self.grid.update()
 
     def _card_menu(self, item: dict, pos: QPoint) -> None:
         if self._saved_busy:
@@ -8388,7 +8633,7 @@ class BackgroundDialog(QDialog):
         self._changed()
 
     def _choose(self) -> None:
-        f = pick_file(self, tr("bg.choose"), "", tr("file.images"))
+        f = pick_picture(self, tr("bg.choose"))
         if not f:
             return
         if QImage(f).isNull():
@@ -8407,7 +8652,10 @@ class BackgroundDialog(QDialog):
         self.opacity = v / 100
         self.pct.setText(f"{v}%")
         self.box.set_state(self.path, self.opacity, self.zoom, self.cx, self.cy)
-        self._changed()
+        # opacity alone: straight to the sharp picture (only re-mixed, ~ms). The quick live copy is softer and was
+        # framed a hair differently, so every pause swapped the two and the picture jittered (owner, 2026-11-11)
+        self._settle.stop()
+        self._push_preview()
 
     def done(self, r) -> None:
         self._settle.stop()
@@ -9664,7 +9912,7 @@ class GameDialog(KeepsTitleBar, FitsScreen, TaskOwner, QDialog):
         self.zoom.blockSignals(False)
 
     def _pick_art(self):
-        f = pick_file(self, tr("file.pick_cover"), "", tr("file.images"))
+        f = pick_picture(self, tr("file.pick_cover"))
         if f and QImage(f).isNull():
             message(self, tr("bg.bad_image"))          # damaged, or not really an image
             return
@@ -9917,10 +10165,14 @@ class GameDialog(KeepsTitleBar, FitsScreen, TaskOwner, QDialog):
 class NameDialog(QDialog):
     """Ask for a folder name."""
 
-    def __init__(self, title: str, name: str, parent=None, label: str = ""):
+    def __init__(self, title: str, name: str, parent=None, label: str = "",
+                 check: Optional[Callable[[str], bool]] = None):
+        """check(name): asked on Save while this window is still open (its own pop-ups open over it); False = stay
+        open. (A pop-up opened the moment this window closed appeared WHITE for a frame - owner, 2026-11-11.)"""
         super().__init__(parent)
         self.setWindowTitle(title)
         self.setMinimumWidth(380)
+        self.check = check
         lay = QVBoxLayout(self)
         lay.setContentsMargins(22, 18, 22, 18)
         lay.addWidget(section(label or tr("folder.name")))
@@ -9934,7 +10186,7 @@ class NameDialog(QDialog):
         cancel.clicked.connect(self.reject)
         ok = QPushButton(tr("game.save"))
         ok.setDefault(True)
-        ok.clicked.connect(lambda: self.accept() if self.edit.text().strip() else None)
+        ok.clicked.connect(self._ok)
         row.addWidget(cancel)
         row.addWidget(ok)
         lay.addSpacing(8)
@@ -9942,6 +10194,10 @@ class NameDialog(QDialog):
 
     def name(self) -> str:
         return self.edit.text().strip()
+
+    def _ok(self) -> None:
+        if self.name() and (self.check is None or self.check(self.name())):
+            self.accept()
 
 
 class ConflictDialog(QDialog):

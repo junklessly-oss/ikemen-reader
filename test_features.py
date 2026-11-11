@@ -3191,6 +3191,139 @@ class SavedThemes(unittest.TestCase):
             d.close()
             app.apply_background("", 0.35)
 
+    def test_order_is_kept_and_new_themes_go_last(self):
+        import themes
+        with tempfile.TemporaryDirectory() as tmp:
+            a, b, c = (themes.add(tmp, n, {}, "F", "F", None, {}) for n in ("A", "B", "C"))
+            themes.reorder(tmp, [c, a])                                       # (b not named: after them)
+            self.assertEqual([t["name"] for t in themes.load(tmp)], ["C", "A", "B"])
+            themes.add(tmp, "D", {}, "F", "F", None, {})
+            themes.rename(tmp, a, "A2")
+            self.assertEqual([t["name"] for t in themes.load(tmp)], ["C", "A2", "B", "D"])
+            themes.delete(tmp, c)
+            themes.reorder(tmp, [c, b])                                       # (a deleted one is skipped)
+            self.assertEqual([t["name"] for t in themes.load(tmp)], ["B", "A2", "D"])
+
+    def test_replace_keeps_name_and_place_and_swaps_the_picture_safely(self):
+        import themes
+        from PySide6.QtGui import QImage, QColor
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "cloud"
+            pics = []
+            for n, colour in (("p1.png", "#112233"), ("p2.png", "#445566")):
+                img = QImage(40, 30, QImage.Format_RGB32)
+                img.fill(QColor(colour))
+                img.save(str(Path(tmp) / n))
+                pics.append(str(Path(tmp) / n))
+            a = themes.add(str(root), "Creme", {"bg": "#111111"}, "F", "F", (pics[0], 0.5, 1, 0.5, 0.5), {})
+            b = themes.add(str(root), "Other", {}, "F", "F", None, {})
+            themes.reorder(str(root), [b, a])
+            old_pic = themes.picture(str(root), themes.load(str(root))[1])
+            themes.replace(str(root), a, {"bg": "#222222"}, "G", "G", (pics[1], 0.7, 1, 0.5, 0.5), {})
+            saved = themes.load(str(root))
+            self.assertEqual([t["name"] for t in saved], ["Other", "Creme"])            # same name, same place
+            self.assertEqual((saved[1]["id"], saved[1]["colors"], saved[1]["font_en"], saved[1]["bg"]["opacity"]),
+                             (a, {"bg": "#222222"}, "G", 0.7))
+            new_pic = themes.picture(str(root), saved[1])
+            self.assertNotEqual(new_pic, old_pic)                                       # a new file name...
+            self.assertFalse(old_pic.exists())                                          # ...and the old one tidied
+            self.assertEqual(QImage(str(new_pic)).pixelColor(0, 0).name(), "#445566")
+            themes.replace(str(root), a, {}, "F", "F", None, {})                        # no background now
+            self.assertFalse(new_pic.exists())
+            self.assertIsNone(themes.load(str(root))[1]["bg"])
+            themes.delete(str(root), a)
+            with self.assertRaises(KeyError):                                           # deleted meanwhile
+                themes.replace(str(root), a, {}, "F", "F", None, {})
+
+    def test_same_name_asks_replace_keep_both_or_cancel(self):
+        import themes
+        from unittest import mock
+        from PySide6.QtWidgets import QApplication
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "cloud"
+            a = themes.add(str(root), "Creme", {"bg": "#111111"}, "Zen Maru Gothic", "Zen Maru Gothic", None, {})
+            app, d, seen = self._dialog(str(root))
+            d._tab(1)
+            asked = []
+
+            def wait():
+                end = time.monotonic() + 10
+                while d._saved_busy and time.monotonic() < end:
+                    QApplication.processEvents()
+                    time.sleep(0.01)
+
+            def save(name, answer):
+                def fake(parent, heading, body, buttons, dismiss="", over=None):
+                    asked.append((heading, body, [k for k, _ in buttons], dismiss))
+                    return answer
+                def ask(title, name_="", check=None):                       # (the name box: Save pressed)
+                    return name if check(name) else ""                      # (False: it stays open; here = closed)
+                with mock.patch.object(d, "_ask_name", ask), mock.patch.object(app, "heading_message", fake):
+                    d._save_current()
+                wait()
+            names = lambda: [t["name"] for t in themes.load(str(root))]
+            save("creme", "cancel")                                       # (capitals don't matter)
+            self.assertEqual(names(), ["Creme"])
+            self.assertEqual(asked[-1][0], app.tr("themes.replace_title"))
+            self.assertIn('"Creme"', asked[-1][1])
+            self.assertEqual((asked[-1][2], asked[-1][3]), (["replace", "both", "cancel"], "cancel"))
+            save("Creme", "both")
+            self.assertEqual(names(), ["Creme", "Creme"])
+            asked.clear()
+            save("Creme ", "replace")
+            self.assertEqual(len(names()), 2)
+            self.assertEqual(themes.load(str(root))[0]["colors"]["bg"], d.colors["bg"])   # the first one replaced
+            self.assertEqual(d.grid.chosen, a)
+            asked.clear()
+            save("Brand New", "cancel")
+            self.assertEqual(asked, [])                                   # a new name: not asked
+            self.assertEqual(names(), ["Creme", "Creme", "Brand New"])
+            d.close()
+
+    def test_dragging_a_card_rearranges_and_esc_cancels(self):
+        import themes
+        from PySide6.QtCore import QEvent, QPointF, Qt
+        from PySide6.QtGui import QKeyEvent, QMouseEvent
+        from PySide6.QtWidgets import QApplication
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "cloud"
+            for n in ("A", "B", "C"):
+                themes.add(str(root), n, {}, "Zen Maru Gothic", "Zen Maru Gothic", None, {})
+            app, d, seen = self._dialog(str(root))
+            d._tab(1)
+            g = d.grid
+            names = lambda: [it["theme"]["name"] for it in g.items]
+
+            def mouse(kind, pos, buttons):
+                g.event(QMouseEvent(kind, QPointF(pos), g.mapToGlobal(QPointF(pos)), Qt.LeftButton, buttons,
+                                    Qt.NoModifier))
+
+            def drag(src, dst, esc=False):
+                a, b = g.card_rect(src).center(), g.card_rect(dst).center()
+                mouse(QEvent.MouseButtonPress, a, Qt.LeftButton)
+                for k in range(1, 11):
+                    mouse(QEvent.MouseMove, a + (b - a) * (k / 10), Qt.LeftButton)
+                if esc:
+                    QApplication.sendEvent(g, QKeyEvent(QEvent.KeyPress, Qt.Key_Escape, Qt.NoModifier))
+                mouse(QEvent.MouseButtonRelease, b, Qt.NoButton)
+
+            drag(0, 2)                                                            # A onto C's place
+            self.assertEqual(names(), ["B", "C", "A"])
+            self.assertIsNone(d.chosen)                                           # a drag isn't a click
+            end = time.monotonic() + 10
+            while d._saved_busy and time.monotonic() < end:
+                QApplication.processEvents()
+                time.sleep(0.01)
+            self.assertEqual([t["name"] for t in themes.load(str(root))], ["B", "C", "A"])   # written for both
+            self.assertEqual(names(), ["B", "C", "A"])                            # (the reload agrees)
+            drag(0, 1, esc=True)
+            self.assertEqual(names(), ["B", "C", "A"])                            # Esc: back as it was
+            self.assertIsNone(g._drag)
+            self.assertIsNone(QApplication.overrideCursor())
+            drag(3, 0)                                                            # the + can't be dragged
+            self.assertEqual(names(), ["B", "C", "A"])
+            d.close()
+
 class ClosedWindowsLeaveNothingBehind(unittest.TestCase):
     """A window closed and deleted a moment after opening: work it had put off "until the next moment" (a drop-down's
     arrow, Settings fitting itself to the screen, Custom Theme's sizing) is dropped with it, not run on a deleted
@@ -7043,3 +7176,29 @@ class PathBoxesShowTheStart(unittest.TestCase):
         finally:
             win.close()
             win.deleteLater()
+
+
+class PicturePickerRemembersFolder(unittest.TestCase):
+    """Choosing a background / cover opens where the last picture came from (owner, 2026-11-11), This PC at first."""
+
+    def test_second_pick_starts_in_the_first_ones_folder(self):
+        os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+        from unittest import mock
+        from PySide6.QtWidgets import QApplication
+        QApplication.instance() or QApplication([])
+        import app
+        with tempfile.TemporaryDirectory() as tmp:
+            pics = Path(tmp) / "Wallpapers"
+            pics.mkdir()
+            starts = []
+            answers = iter([str(pics / "a.png"), "", str(pics / "b.png")])
+
+            def fake_pick(parent, caption, path="", filter=""):
+                starts.append(path)
+                return next(answers)
+            with mock.patch.object(app, "pick_file", fake_pick), \
+                    mock.patch.object(app, "default_app_dir", lambda: Path(tmp)):
+                self.assertEqual(app.pick_picture(None, "x"), str(pics / "a.png"))
+                self.assertEqual(app.pick_picture(None, "x"), "")              # cancelled: remembered folder kept
+                app.pick_picture(None, "x")
+            self.assertEqual(starts, ["", str(pics), str(pics)])

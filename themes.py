@@ -48,9 +48,26 @@ def _write(root: str, themes: dict) -> None:
 
 
 def load(root: str) -> list[dict]:
-    """Every saved theme (each with its "id"), oldest first."""
+    """Every saved theme (each with its "id"), in the owner's order (dragged in Saved Themes); themes not yet placed
+    (new ones, or saved by an older version) come after, oldest first."""
     out = [{**t, "id": k} for k, t in _read(root).items()]
-    return sorted(out, key=lambda t: (t.get("saved_at") or 0, t["id"]))
+
+    def key(t):
+        o, at = t.get("order"), t.get("saved_at")
+        placed = isinstance(o, (int, float)) and not isinstance(o, bool)
+        return (0 if placed else 1, o if placed else 0, at if isinstance(at, (int, float)) else 0, t["id"])
+    return sorted(out, key=key)
+
+
+def reorder(root: str, ids: list[str]) -> None:
+    """Put the themes in this order (stored per theme, so older versions keep it when they rewrite the list). Themes
+    not in `ids` (the other device saved one meanwhile) go after them, as they were."""
+    themes = _read(root, strict=True)
+    order = [tid for tid in ids if tid in themes]
+    rest = [t["id"] for t in load(root) if t["id"] not in order]
+    for i, tid in enumerate(order + rest):
+        themes[tid]["order"] = i
+    _write(root, themes)
 
 
 def add(root: str, name: str, colors: dict, font_en: str, font_ja: str, bg: Optional[tuple],
@@ -58,11 +75,65 @@ def add(root: str, name: str, colors: dict, font_en: str, font_ja: str, bg: Opti
     """Save a theme. bg = (picture, opacity, zoom, x, y) or None; font_files = family -> file for fonts the
     owner added (built-in fonts need no copy). Returns its id."""
     tid = uuid.uuid4().hex[:12]
+    entry = _entry(root, tid, tid, name, colors, font_en, font_ja, bg, font_files)
+    themes = _read(root, strict=True)         # (read again just before writing: the other device may have added one)
+    placed = [t["order"] for t in themes.values() if isinstance(t.get("order"), (int, float))
+              and not isinstance(t.get("order"), bool)]
+    if placed:
+        entry["order"] = max(placed) + 1      # (last, after the arranged ones)
+    themes[tid] = entry
+    _write(root, themes)
+    return tid
+
+
+def replace(root: str, tid: str, colors: dict, font_en: str, font_ja: str, bg: Optional[tuple],
+            font_files: dict) -> None:
+    """Give a saved theme the current look (Save Current Theme with a name already in use -> Replace). It keeps its
+    name and place. The new picture gets a new file name and the old one is removed only after the list points at
+    the new one, so a failure part-way never leaves the theme without either."""
+    themes = _read(root, strict=True)
+    old = themes.get(tid)
+    if old is None:                           # (deleted meanwhile, e.g. on the other device)
+        raise KeyError(tid)
+    entry = _entry(root, tid, f"{tid}_{uuid.uuid4().hex[:6]}", old.get("name", ""), colors, font_en, font_ja, bg,
+                   font_files)
+    for k in ("order", "saved_at"):           # (its place: arranged, or by when it was first saved)
+        if k in old:
+            entry[k] = old[k]
+    themes = _read(root, strict=True)
+    if tid not in themes:
+        raise KeyError(tid)
+    themes[tid] = entry
+    _write(root, themes)
+    _tidy(root, themes, old)
+
+
+def _tidy(root: str, themes: dict, gone: dict) -> None:
+    """Remove the picture and font files of an old version of a theme that no saved theme uses any more."""
+    base = folder(root)
+    pics = {t["bg"].get("file") for t in themes.values() if isinstance(t.get("bg"), dict)}
+    if isinstance(gone.get("bg"), dict) and gone["bg"].get("file") not in pics:
+        try:
+            (base / "pictures" / gone["bg"]["file"]).unlink()
+        except (OSError, KeyError, TypeError):
+            pass
+    used = {f for t in themes.values() for f in (t.get("fonts") or {}).values()}
+    for f in (gone.get("fonts") or {}).values():
+        if f not in used:
+            try:
+                (base / "fonts" / f).unlink()
+            except OSError:
+                pass
+
+
+def _entry(root: str, tid: str, pic_name: str, name: str, colors: dict, font_en: str, font_ja: str,
+           bg: Optional[tuple], font_files: dict) -> dict:
+    """A theme's list entry, its picture and added font files copied into the cloud's themes folder."""
     base = folder(root)
     entry = {"name": name, "colors": dict(colors), "font_en": font_en, "font_ja": font_ja, "bg": None,
              "fonts": {}, "saved_at": time.time()}
     if bg and bg[0] and Path(bg[0]).is_file():
-        pic = base / "pictures" / f"{tid}{Path(bg[0]).suffix.lower()}"
+        pic = base / "pictures" / f"{pic_name}{Path(bg[0]).suffix.lower()}"
         pic.parent.mkdir(parents=True, exist_ok=True)
         shutil.copy2(bg[0], pic)
         entry["bg"] = {"file": pic.name, "opacity": bg[1], "zoom": bg[2], "x": bg[3], "y": bg[4]}
@@ -78,10 +149,7 @@ def add(root: str, name: str, colors: dict, font_en: str, font_ja: str, bg: Opti
             if not dest.exists():
                 shutil.copy2(src, dest)
             entry["fonts"][fam] = dest.name
-    themes = _read(root, strict=True)         # (read again just before writing: the other device may have added one)
-    themes[tid] = entry
-    _write(root, themes)
-    return tid
+    return entry
 
 
 def rename(root: str, tid: str, name: str) -> None:
@@ -98,19 +166,7 @@ def delete(root: str, tid: str) -> None:
     if gone is None:
         return
     _write(root, themes)
-    base = folder(root)
-    if isinstance(gone.get("bg"), dict):
-        try:
-            (base / "pictures" / gone["bg"]["file"]).unlink()
-        except (OSError, KeyError, TypeError):
-            pass
-    used = {f for t in themes.values() for f in (t.get("fonts") or {}).values()}
-    for f in (gone.get("fonts") or {}).values():
-        if f not in used:
-            try:
-                (base / "fonts" / f).unlink()
-            except OSError:
-                pass
+    _tidy(root, themes, gone)
 
 
 def merge(solo_root: str, cloud_root: str, at_start: dict) -> None:
