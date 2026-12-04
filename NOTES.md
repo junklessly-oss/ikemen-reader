@@ -1795,3 +1795,92 @@ before changing it.
   each), covers stretch to fill - I wrongly said the laptop screen was 1200x833 (that's the window); asked the owner
   what they see there (no answer yet).
 
+
+## Session 2026-12-03 (owner's list; uncommitted)
+- Refresh button (assets/Refresh.png, owner's icon): RefreshButton(TrashButton) right of the trash (owner moved it there), same size + gaps
+  (Edit 18 | bookmark 2 | trash 2 | refresh; icon centres 54 px apart, measured). Both Devices only: hidden with its gap
+  on My Device (_show_refresh, in both mode-switch spots). Click = refresh_soon + _check_sync (not quiet: "Syncing") +
+  update check (if not asked yet); conflicts offered again. Arrows turn round their middle (CENTRE_PIVOT) while the check
+  runs, finish the turn they're on (at least one) and rest upright; stopped from _update_sync_label (_refresh_done,
+  waits for a _recheck). Nothing new -> status "Everything Is Up to Date". Checked on screen.
+- Closing (owner: "closes never clean", "force close prompt so often"): measured first close 4-12 s after start = 8.2 s
+  (closeEvent waited for the start-up save check up to 5 s + main 3 s more) - a start in that time waited 8 s for an
+  answer, then asked "Isn't Responding". exit.log 2026-11-13: window thread in Qt code with no Python frame = Python's
+  own teardown hanging after main(). Fixes: StatusChecker.stop() (finishes the game it's on, skips the rest); the window
+  hides at once in closeEvent; the instance listener closes at once and closing.txt (pid) is written - a new start
+  sees it (closing_copy_running) and waits silently for that copy (wait_for_closing_copy, <= EXIT_GUARD_S + 5) instead of
+  asking; main() ends with end_now() = atexit funcs + flush + os._exit (skips the teardown that hung). Measured: close
+  4 s after start 0.7 s, normally 0.2 s; close + instant reopen opened with no prompt. One copy open a few minutes took
+  5.1 s (a background check mid-game, likely) - unseen now.
+- Closed-game detection: left as is (game's pids watched ~7x/s, 2 s grace for launcher hand-overs). Possible later: a
+  per-process wait (WaitForMultipleObjects) - gains < 0.15 s only.
+- Sync light centring: drawn concentric at every sub-pixel offset (measured < 0.005 px) and on a real screenshot (dark
+  theme + background, 4 lights x10 zoom): centred. Not reproduced; ask the owner for the place/state if seen again.
+- Cloud audit: games (incl. notes, status, per-device paths/playtime), artwork, saves (+ registry), folders, order, views,
+  themes, devices, discord, device_settings all in the cloud. Gap fixed: the OTHER device's views/<slot>.json is now in
+  change_signature, so its rearranging shows live in the Other Device view (own file left out: own writes).
+- "This Is" hint: + "Choose My Device to use Ikemen Reader on this computer only, without syncing." (EN + JA).
+- Guide: refresh button line (dual-only, EN + JA).
+- Sturdiness audit (owner: "do the full sturdiness check"), read: sync_engine, regsync, updater, launcher.play, library
+  writes, notes saving. Fixed:
+  * Cloud folder missing (Google Drive stall, 2026-10-20 kind): a write rebuilt "VNSaves" from scratch (Drive keeps two
+    folders of one name) and a sync saw an empty cloud -> uploaded over the other device's newer saves. Now
+    sync_engine.CloudMissing: SyncEngine._need_cloud refuses a game this device synced before (first setups still make
+    the folder); Library.strict (MainWindow + vn.py; tests leave it off) refuses every library write (Library._write,
+    covers); themes add / list writes and devsync publish call need_cloud.
+  * Time read lost when record_session failed as the game closed (except OSError: pass): now kept locally
+    (library.keep_session -> %APPDATA%\IkemenReader\pending_sessions.json) and added by apply_pending_sessions after every
+    save check (MainWindow._apply_pending; never moves "last read" back; dropped only when the cloud answers and the game
+    file is really gone - a first version dropped them all while the cloud was missing: caught by the new test).
+  * Notes that failed to save were lost (box already closed): kept in unsaved_notes.json (keep_notes), message
+    notes.kept, written by apply_unsaved_notes, and the notes box shows the kept copy meanwhile; same on exit flush.
+  * Duplicate game file "G (1).json" sorted BEFORE "G.json" and won in list_games (shown copy != the file edits go to):
+    the game's own file now wins.
+  * Logs (*.log in the app folder) trimmed to their newest 256 KB once past 512 KB, at start (trim_logs).
+  Checked, fine: regsync (HKCU safe area, validated before touching, backed up), updater (SHA-256, zip-slip refused,
+  rollback), sync_engine backups / atomic writes / conflicts, settings backup.
+  Not changed: registry import deletes then writes the key (a failure mid-way leaves it partial; the pull's backup
+  restores it) - fine as is.
+- Tests: test_features.Sturdiness20261203 (10 tests: refresh button, checker stop, cloud missing, strict library,
+  kept time read, kept notes, duplicate file, other device's view, log trim, closing marker).
+- Wrapper launchers (owner: BLACK SHEEP TOWN "doesn't detect the close"; "odd use case scenarios ... not a problem"):
+  its exe is BST-Sync\Play BST.exe (owner's own wrapper, 6 KB) -> "Play BST (with text hook).bat" -> `start`s
+  LunaTranslator (if not open), ..\Bst.exe and a Frida text extractor (bst-sync\.venv python, closes with the game).
+  Luna joined the session's family (child of the .bat) and never closes -> the session never ended (+ its time counted).
+  Fix: launcher.HELPER_PREFIXES / _is_helper - outside tools (Luna / LunaHost / LunaHook, Textractor, Anki, Magpie,
+  console hosts, Discord, Steam, Explorer, LE, Meikipop, Ikemen Reader) aren't followed when a launcher starts them, nor
+  anything they start; Settings' Luna / LE / Anki folders never count (helper_dirs from play()). By name only for
+  launcher-started programs: a game named like a tool still counts in its own folder. Tests: WrapperLaunchers (3).
+  Not done (rare): a wrapper in its own subfolder makes already_running / the download guard look only there (game
+  started outside Ikemen Reader then Read: not noticed as open). Idea if needed: remember the folder of the session's
+  main window process locally per game.
+- BLACK SHEEP TOWN, round 2 (owner: "Doesn't detect it"; then "do all of this yourself"). The owner's 22:36 session
+  ended after 37 s while the game ran on (saves at 22:45). Recorded real launches (scratch bstrec*.py): Play BST.exe =
+  .NET wrapper: runs the .bat through a hidden cmd (stdin/out redirected), then waits by name for Bst/BstPlayer. The cmd
+  lives ~0.3 s; a busy moment between two looks and it was never seen -> Bst.exe's parent unknown -> not linked to the
+  launch (seen once in a recording: family stayed {wrapper}). Fix: launcher.LaunchJob - each launch (track_root) starts
+  its program SUSPENDED, puts it in a Windows job (BREAKAWAY_OK, no kill-on-close), resumes it (NtResumeProcess,
+  psutil fallback: never left paused); job members join the family each look (minus tools and what tools started).
+  Admin launches (prompt) and Luna launches: no job, as before. Test LaunchJobs (fails with the job switched off).
+- The wrapper also stays ~100 s after the game closes. LINGER_S (5 s) / _lingering: once every window of the launch has
+  been gone 5 s, nothing new joined, and what's left is windowless and not started by anything that had a window ->
+  session over, time read cut where the last window went. Frida's helper (%TEMP%\frida-*\idund.exe, lingers ~30 s)
+  is a tool. Real runs: session ended 31.5 s after closing (before the Frida rule), then 5.8 s. Tests: LingeringLaunchers.
+- Hand-overs through other programs (owner: "some launches can be routed through other programs"): HANDOVER_S 30 s -
+  until a launch has shown a window, everything ending doesn't end the session at once: it waits up to 30 s for the
+  game to come back (its folder or the job), e.g. a game restarting itself through Steam / DMM that first has to start.
+  Normal 2 s grace once a window was seen. Stop pressed while waiting ends the wait. Only from the window (PlayWorker
+  passes launcher.HANDOVER_S; play()/run() default 0, so tests keep their quick graces). Tests: HandOvers (2).
+  Routing already covered: job (wrapper / .bat / loader chains), the game's folder (relaunches through a platform),
+  Luna / LE, admin prompt; platforms themselves (Steam, Discord...) are tools, never the game.
+- Flaky test fixed: SaveFolderSuggestionsInTheWindow.test_game_window_and_read_button failed 1 in 3-4 runs, also on the
+  last commit (checked in a temporary worktree): the window's first background check, started as it opens, filled the
+  save folder in before the test switched guessing off. certain_saves now patched before the window exists (5/5).
+- Final full run before the hand-over rule: 343 tests, 342 OK + that flaky one.
+- In-game exit tested for real (owner: "Test it with an in-game exit yourself"): BST title screen Exit -> ゲームを終了しますか？
+  はい at 23:18:57; Bst.exe gone 23:18:58, session ended 23:19:03 (5 s, the linger rule; wrapper Play BST.exe still
+  waiting), 73.7 s read for a 74 s run. Window title "Bst" isn't usable, so no title change (as before).
+- Review pass after the hand-over rule: the linger rule now needs "nothing joined after the last window went"
+  (newest_join < last_window) instead of "nothing new for 5 s": a VN restarting itself (some do after a display setting)
+  with a slow new window kept the session only 5 s before. Test added to LingeringLaunchers. One joined line tidied.
+- Final full run on the final code (2026-12-03 23:31): 345 tests, all OK (~8.4 min, app open).

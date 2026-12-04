@@ -168,6 +168,9 @@ GUIDE = {
             "- A game with a reading status gets a little bookmark in that status's colour in the top-right corner "
             "of its cover (also inside folders and on a folder's cover). The bookmark button next to the trash can "
             "hides or shows them; your choice is remembered. The colours can be changed in a custom theme.",
+            "§- The refresh button (the two arrows right of the trash can) checks both devices right away: it reads "
+            "the library again, syncs every game whose saves are safe to sync (as at start-up) and looks for a new "
+            "version. The arrows turn until it's done.",
             "- Folders: drag a game onto the middle of another game to put them both in a new folder, or onto a folder to add "
             "it. Inside a folder, drag a game onto \"‹ Library\" to take it out. Right-click a folder to rename or "
             "remove it (its games go back to the library), or click its name at the top while it's open to rename it "
@@ -319,6 +322,8 @@ GUIDE = {
             "ゲームを削除するとメモも削除されます（事前にお知らせします）。",
             "- プレイ状況を設定したゲームには、カバーの右上にその状況の色のしおりが付きます（フォルダーの中やフォルダーのカバーにも表示されます）。"
             "ゴミ箱の隣にあるしおりのボタンで表示・非表示を切り替えられます。この設定は次回以降も保持されます。色はカスタムテーマで変更できます。",
+            "§- 更新ボタン（ゴミ箱の右にある2つの矢印）を押すと、すぐに両方の端末を確認します。ライブラリを読み込み直し、"
+            "安全に同期できるセーブを（起動時と同じように）同期し、新しいバージョンがないかも確認します。終わるまで矢印が回ります。",
             "- フォルダー：ゲームを別のゲームの中央にドラッグすると、2つをまとめた新しいフォルダーができます。フォルダーにドラッグすると追加されます。フォルダーの中では、ゲームを「‹ ライブラリ」"
             "にドラッグすると外に出せます。フォルダーを右クリックすると、名前の変更や解除ができます（中のゲームはライブラリに戻ります）。"
             "開いているフォルダーは、上の名前をクリックしても名前を変更できます。フォルダーを開いたまま追加したゲームは、そのフォルダーに入ります。",

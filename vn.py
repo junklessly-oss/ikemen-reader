@@ -84,6 +84,7 @@ def main() -> None:
 
     settings = need_settings()
     library = Library(settings.library_root)     # (My Device: this computer's own copy, never the cloud)
+    library.strict = True
 
     if args.cmd == "add":
         g = library.add_game(args.title, settings.machine_name, args.exe, args.save, args.art)

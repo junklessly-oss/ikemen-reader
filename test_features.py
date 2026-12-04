@@ -1353,6 +1353,11 @@ class SaveFolderSuggestionsInTheWindow(unittest.TestCase):
 
             # Read with no save folder: offered first; "Use This Folder" saves it, then the game starts
             # (this place is certain, so the library would fill it in by itself: FewerGuesses; off here to test asking)
+            # (kept off from before the window exists: its own first background check, started as it opens, sometimes
+            # filled the folder in by itself before Read was pressed - 1 run in 3-4, also before 2026-12-03)
+            no_guess = mock.patch.object(app, "certain_saves", return_value={})
+            no_guess.start()
+            self.addCleanup(no_guess.stop)
             w = app.MainWindow(settings)
             started = []
             fake = mock.MagicMock()
@@ -7202,3 +7207,329 @@ class PicturePickerRemembersFolder(unittest.TestCase):
                 self.assertEqual(app.pick_picture(None, "x"), "")              # cancelled: remembered folder kept
                 app.pick_picture(None, "x")
             self.assertEqual(starts, ["", str(pics), str(pics)])
+
+
+class Sturdiness20261203(unittest.TestCase):
+    """2026-12-03: refresh button, quick close, the cloud folder going missing, time read and notes kept locally,
+    duplicate game files, the other device's arrangement, log trimming."""
+
+    def _app(self):
+        os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+        from PySide6.QtWidgets import QApplication
+        QApplication.instance() or QApplication([])
+        import app
+        return app
+
+    def test_refresh_button_turns_then_rests_upright(self):
+        app = self._app()
+        b = app.RefreshButton()
+        self.assertTrue(b._settled())
+        b.set_busy(True)
+        self.assertTrue(b.busy)
+        self.assertFalse(b._settled())
+        start = b._spin_from
+        b.set_busy(False)                                   # done at once: still one whole turn
+        self.assertAlmostEqual(b._stop_at, start + b.SPIN_S, places=6)
+        self.assertNotEqual(b._angle(start + b.SPIN_S / 2), 0.0)
+        self.assertEqual(b._angle(b._stop_at + 0.01), 0.0)
+        self.assertTrue(b._settled())
+        b.deleteLater()
+
+    def test_status_checker_stops_between_games(self):
+        app = self._app()
+        seen = []
+
+        class Eng:
+            pass
+        from types import SimpleNamespace
+        c = app.StatusChecker(Eng(), [SimpleNamespace(game_id=str(i)) for i in range(3)], "PC", set())
+        from unittest import mock
+        def fake_state(engine, g, machine):
+            seen.append(g)
+            c.stop()
+            return "synced"
+        with mock.patch.object(app, "sync_state", fake_state):
+            c.run()
+        self.assertEqual(len(seen), 1)                      # the game it was on finished, the rest skipped
+
+    def test_sync_refused_while_the_cloud_folder_is_missing(self):
+        from sync_engine import CloudMissing
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            cloud, saves = root / "My Drive" / "VNSaves", root / "saves"
+            cloud.mkdir(parents=True)
+            saves.mkdir()
+            (saves / "s.dat").write_text("1")
+            eng = SyncEngine(cloud, root / "state")
+            self.assertIs(eng.sync_if_safe("G", saves), Action.PUSHED)
+            cloud.rename(root / "My Drive" / "away")        # Google Drive stalled: "no such folder"
+            (saves / "s.dat").write_text("2")
+            with self.assertRaises(CloudMissing):
+                eng.sync_if_safe("G", saves)
+            with self.assertRaises(CloudMissing):
+                eng.after_exit("G", saves)
+            self.assertFalse(cloud.exists())                # never rebuilt beside the real one
+            fresh = SyncEngine(root / "new cloud", root / "state2")   # never synced: a first setup still works
+            self.assertIs(fresh.sync_if_safe("G", saves), Action.PUSHED)
+
+    def test_strict_library_never_writes_into_a_missing_folder(self):
+        from sync_engine import CloudMissing
+        with tempfile.TemporaryDirectory() as tmp:
+            cloud = Path(tmp) / "VNSaves"
+            lib = Library(cloud)
+            lib.strict = True
+            with self.assertRaises(CloudMissing):
+                lib.set_library_order(["a"])
+            self.assertFalse(cloud.exists())
+            lib.strict = False
+            lib._write(lib.order_file, "{}")                 # (tests and first setups may make it)
+            self.assertTrue(lib.order_file.is_file())
+
+    def test_time_read_kept_until_the_cloud_answers(self):
+        import library as L
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            cloud, app_dir = root / "VNSaves", root / "app"
+            app_dir.mkdir()
+            lib = Library(cloud)
+            g = lib.add_game("Game", "PC", str(root / "g.exe"), str(root / "saves"))
+            lib.record_session(g.game_id, "PC", 10, when=2000.0)
+            L.keep_session(app_dir, g.game_id, "PC", 60, 1000.0)          # older than the last session
+            L.keep_session(app_dir, "gone", "PC", 5, 1000.0)
+            lib.strict = True
+            away = root / "away"
+            cloud.rename(away)
+            self.assertEqual(L.apply_pending_sessions(lib, app_dir), 0)    # still missing: kept
+            self.assertTrue((app_dir / L.PENDING_SESSIONS).is_file())
+            away.rename(cloud)
+            self.assertEqual(L.apply_pending_sessions(lib, app_dir), 1)
+            fresh = lib.get(g.game_id)
+            self.assertAlmostEqual(fresh.playtime["PC"], 70)
+            self.assertEqual(fresh.last_played, 2000.0)                    # never moved back
+            self.assertFalse((app_dir / L.PENDING_SESSIONS).exists())
+
+    def test_notes_kept_until_the_cloud_answers(self):
+        import library as L
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            cloud, app_dir = root / "VNSaves", root / "app"
+            app_dir.mkdir()
+            lib = Library(cloud)
+            g = lib.add_game("Game", "PC", str(root / "g.exe"), str(root / "saves"))
+            L.keep_notes(app_dir, g.game_id, "メモ")
+            self.assertEqual(L.unsaved_notes(app_dir), {g.game_id: "メモ"})
+            self.assertEqual(L.apply_unsaved_notes(lib, app_dir), 1)
+            self.assertEqual(lib.get(g.game_id).notes, "メモ")
+            self.assertEqual(L.unsaved_notes(app_dir), {})
+
+    def test_own_game_file_wins_over_a_sync_duplicate(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            lib = Library(Path(tmp) / "VNSaves")
+            g = lib.add_game("Game", "PC", str(Path(tmp) / "g.exe"), str(Path(tmp) / "saves"))
+            own = lib._file(g.game_id)
+            dup = own.with_name(own.stem + " (1).json")
+            data = json.loads(own.read_text("utf-8"))
+            data["title"] = "Old Copy"
+            dup.write_text(json.dumps(data), "utf-8")
+            self.assertEqual([x.title for x in lib.list_games()], ["Game"])
+
+    def test_other_devices_arrangement_is_in_the_live_check(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            lib = Library(Path(tmp) / "VNSaves")
+            lib.games_dir.mkdir(parents=True)
+            lib.slot = "PC"
+            before = lib.change_signature()
+            (lib.root / "views").mkdir()
+            (lib.root / "views" / "PC.json").write_text("{}")                # our own: not news
+            self.assertEqual(lib.change_signature(), before)
+            (lib.root / "views" / "Laptop.json").write_text("{}")            # the other device's
+            self.assertNotEqual(lib.change_signature(), before)
+
+    def test_big_logs_trimmed_at_start(self):
+        app = self._app()
+        from unittest import mock
+        with tempfile.TemporaryDirectory() as tmp:
+            log = Path(tmp) / "error.log"
+            log.write_bytes(b"old line\n" * (app.LOG_LIMIT // 9 + 1000) + b"newest line\n")
+            small = Path(tmp) / "exit.log"
+            small.write_bytes(b"kept\n")
+            with mock.patch.object(app, "default_app_dir", lambda: Path(tmp)):
+                app.trim_logs()
+            self.assertLessEqual(log.stat().st_size, app.LOG_LIMIT // 2)
+            self.assertTrue(log.read_bytes().endswith(b"newest line\n"))
+            self.assertTrue(log.read_bytes().startswith(b"old line\n"))      # cut at a line's start
+            self.assertEqual(small.read_bytes(), b"kept\n")
+
+    def test_closing_marker_names_this_copy(self):
+        app = self._app()
+        from unittest import mock
+        with tempfile.TemporaryDirectory() as tmp:
+            with mock.patch.object(app, "default_app_dir", lambda: Path(tmp)):
+                app.mark_closing()
+                self.assertEqual((Path(tmp) / "closing.txt").read_text(), str(os.getpid()))
+                self.assertFalse(app.closing_copy_running())                 # (it's us, not another copy)
+                app.clear_closing()
+                self.assertFalse((Path(tmp) / "closing.txt").exists())
+
+
+class WrapperLaunchers(unittest.TestCase):
+    """2026-12-03 (owner, BLACK SHEEP TOWN): Play BST.exe -> .bat -> LunaTranslator + the game (one folder up) + a text
+    extractor. Luna stayed open after the game closed, so the session never ended. Outside tools aren't the game."""
+
+    def test_tools_started_by_a_launcher_are_not_the_game(self):
+        import launcher
+        from unittest import mock
+        t = time.time()
+        bst = r"D:\Games\BLACK SHEEP TOWN"
+        procs = [
+            {"pid": 101, "ppid": 1, "exe": bst + r"\BST-Sync\Play BST.exe", "create_time": t},
+            {"pid": 102, "ppid": 101, "exe": r"C:\Windows\System32\cmd.exe", "create_time": t + 0.1},
+            {"pid": 103, "ppid": 102, "exe": r"C:\Users\x\Desktop\LunaHook\LunaTranslator\LunaTranslator.exe",
+             "create_time": t + 0.2},
+            {"pid": 104, "ppid": 103, "exe": r"C:\Users\x\Desktop\LunaHook\LunaTranslator\files\LunaHost64.exe",
+             "create_time": t + 0.3},
+            {"pid": 105, "ppid": 102, "exe": bst + r"\Bst.exe", "create_time": t + 0.2},
+            {"pid": 106, "ppid": 102, "exe": r"C:\Windows\System32\conhost.exe", "create_time": t + 0.2},
+            {"pid": 107, "ppid": 1, "exe": r"C:\Other\Game.exe", "create_time": t + 0.2},     # not ours at all
+            {"pid": 108, "ppid": 105, "exe": r"C:\Users\x\AppData\Local\Temp\frida-17.30.1-06feb\idund.exe",
+             "create_time": t + 0.9},                                     # Frida's helper (the text extractor's)
+        ]
+        with mock.patch.object(launcher, "_scan", lambda: procs):
+            found = launcher._related_processes(None, Path(bst) / "BST-Sync", {101: t}, t)
+            self.assertEqual(set(found), {101, 102, 105})            # wrapper, .bat, the game - not Luna & co.
+            game_gone = [p for p in procs if p["pid"] not in (101, 102, 105, 108)]
+        with mock.patch.object(launcher, "_scan", lambda: game_gone):
+            self.assertEqual(launcher._related_processes(None, Path(bst) / "BST-Sync", {101: t}, t), {})
+
+    def test_tool_folders_from_settings_never_count(self):
+        import launcher
+        from unittest import mock
+        t = time.time()
+        procs = [{"pid": 201, "ppid": 1, "exe": r"D:\G\start.exe", "create_time": t},
+                 {"pid": 202, "ppid": 201, "exe": r"E:\Tools\MyHooker\hook.exe", "create_time": t + 0.1}]
+        with mock.patch.object(launcher, "_scan", lambda: procs):
+            self.assertEqual(set(launcher._related_processes(None, Path(r"D:\G"), {201: t}, t)), {201, 202})
+            self.assertEqual(set(launcher._related_processes(None, Path(r"D:\G"), {201: t}, t,
+                                                             helper_dirs=(r"E:\Tools\MyHooker",))), {201})
+
+    def test_a_game_named_like_a_tool_still_counts_in_its_own_folder(self):
+        import launcher
+        from unittest import mock
+        procs = [{"pid": 301, "ppid": 1, "exe": r"D:\Agent Game\Explorer Quest.exe", "create_time": time.time()}]
+        with mock.patch.object(launcher, "_scan", lambda: procs):
+            self.assertEqual(set(launcher._related_processes(None, Path(r"D:\Agent Game"))), {301})
+
+
+class LaunchJobs(unittest.TestCase):
+    """2026-12-03: a launcher -> short-lived in-between program -> the game. If the tracker missed the in-between one
+    (busy for a moment), the game wasn't linked to the launch and the session ended early (BLACK SHEEP TOWN). The
+    launch's Windows job holds everything it starts, however briefly each lived."""
+
+    @unittest.skipUnless(sys.platform == "win32", "Windows jobs")
+    def test_game_behind_a_short_lived_program_is_followed_even_when_the_tracker_looks_away(self):
+        import launcher
+        from unittest import mock
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp = Path(tmp)
+            (tmp / "launcher").mkdir()
+            game_dir = tmp / "elsewhere"
+            game_dir.mkdir()
+            game = game_dir / "game.py"
+            game.write_text("import time; time.sleep(4)\n")
+            middle = tmp / "launcher" / "middle.py"          # the .bat's part: starts the game and ends at once
+            middle.write_text(f"import subprocess, sys; subprocess.Popen([sys.executable, {str(game)!r}])\n")
+            start = tmp / "launcher" / "start.py"            # Play BST.exe's part: runs the middle one, then leaves
+            start.write_text(f"import subprocess, sys; subprocess.run([sys.executable, {str(middle)!r}])\n")
+            orig, calls = launcher._related_processes, [0]
+
+            def busy_at_first(*a, **k):
+                calls[0] += 1
+                if calls[0] == 1:
+                    time.sleep(1.5)                          # the window was busy: the in-between program came and went
+                return orig(*a, **k)
+            t = time.monotonic()
+            with mock.patch.object(launcher, "_related_processes", busy_at_first):
+                info = launcher.run([sys.executable, str(start)], tmp / "launcher", poll=0.2, grace=0.5)
+            self.assertTrue(info.started)
+            self.assertGreater(time.monotonic() - t, 3.5)    # it lasted as long as the game did
+
+
+class LingeringLaunchers(unittest.TestCase):
+    """2026-12-03: Play BST.exe stayed ~100 s after BLACK SHEEP TOWN closed. A windowless launcher left alone after
+    every window went ends the session (time read cut where the window went); tray games / hand-overs don't."""
+
+    def test_decisions(self):
+        from launcher import LINGER_S, _lingering
+        later = 100.0 + LINGER_S + 0.1
+        parents = {1: 0, 5: 1, 9: 5}                      # 1 = launcher, 5 = game (had the window), 9 = game's child
+        self.assertTrue(_lingering({1: False}, {5}, parents, 100.0, 50.0, later))     # only the launcher left
+        self.assertFalse(_lingering({1: False}, {5}, parents, 100.0, 50.0, 101.0))    # not long enough yet
+        self.assertFalse(_lingering({5: True}, {5}, parents, 100.0, 50.0, later))     # the game, hidden to the tray
+        self.assertFalse(_lingering({1: False, 9: False}, {5}, parents, 100.0, 50.0, later))  # started by the game
+        self.assertFalse(_lingering({1: False}, {1}, parents, 100.0, 50.0, later))    # the launcher's own menu window
+        self.assertFalse(_lingering({1: False}, set(), parents, None, 50.0, later))   # never saw a window: as before
+        self.assertFalse(_lingering({1: False}, {5}, parents, 100.0, later - 1, later))  # something new just started
+        self.assertFalse(_lingering({1: False, 7: False}, {5}, parents, 100.0, 101.0, later + 60))  # the game restarting
+        # itself (7 joined after the window went), however slow its new window is
+
+    @unittest.skipUnless(sys.platform == "win32", "Windows windows")
+    def test_launcher_that_stays_after_the_game_closed(self):
+        import launcher
+        try:
+            import tkinter  # noqa: F401
+        except ImportError:
+            self.skipTest("no tkinter")
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp = Path(tmp)
+            game = tmp / "game.py"
+            game.write_text("import tkinter as t\nr = t.Tk(); r.title('Stand-in Game 12345'); r.after(2500, r.destroy)\n"
+                            "r.mainloop()\n")
+            start = tmp / "start.py"                       # waits on long after the game (like Play BST.exe)
+            start.write_text(f"import subprocess, sys, time\nsubprocess.Popen([sys.executable, {str(game)!r}])\n"
+                             "time.sleep(40)\n")
+            t = time.monotonic()
+            info = launcher.run([sys.executable, str(start)], tmp, poll=0.3, grace=0.5, cwd=Path(tempfile.gettempdir()))
+            took = time.monotonic() - t
+            self.assertLess(took, 2.5 + launcher.LINGER_S + 4)            # not the launcher's 40 s
+            self.assertLess(info.seconds, 2.5 + 2.5)                     # time read stops where the window went
+            self.assertEqual(info.window_title, "Stand-in Game 12345")
+            import psutil                                                # (tidy: the launcher still waiting)
+            for p in psutil.process_iter(["cmdline"]):
+                try:
+                    if str(start) in (p.info["cmdline"] or []):
+                        p.kill()
+                        p.wait(5)
+                except Exception:
+                    pass
+
+
+class HandOvers(unittest.TestCase):
+    """2026-12-03: a game that hands over through another program (restarts itself through Steam / DMM, which may first
+    have to start) is gone for a few seconds before it's back. Before any window, the session waits HANDOVER_S."""
+
+    def _run(self, handover):
+        import launcher
+        from unittest import mock
+        t0 = time.monotonic()
+
+        def fake(*a, **k):
+            t = time.monotonic() - t0
+            if t < 0.5:
+                return {999901: False}                  # the first program: hands over and quits
+            if 3.5 <= t < 5.0:
+                return {999902: True}                   # the game, back through the other program
+            return {}
+        with mock.patch.object(launcher, "_related_processes", fake), \
+                mock.patch.object(launcher, "_window_titles", lambda: {}):
+            info = launcher.run([sys.executable, "-c", "pass"], Path(tempfile.gettempdir()), poll=0.2, grace=0.5,
+                                handover=handover)
+        return info, time.monotonic() - t0
+
+    def test_waits_for_the_game_to_come_back(self):
+        info, took = self._run(handover=4.0)
+        self.assertTrue(info.started)
+        self.assertGreater(took, 5.0)                   # it saw the game come back (ended after it, not in the gap)
+
+    def test_without_waiting_it_ends_in_the_gap(self):
+        _info, took = self._run(handover=0.0)
+        self.assertLess(took, 3.0)

@@ -19,6 +19,14 @@ from pathlib import Path
 from typing import Optional
 
 from library import _atomic_write
+from sync_engine import need_cloud as _need_cloud
+
+STRICT = False      # the program (app.main): never write into a cloud folder that's missing (see sync_engine.CloudMissing)
+
+
+def need_cloud(root) -> None:
+    if STRICT:
+        _need_cloud(root)
 
 FOLDER = "themes"
 
@@ -44,6 +52,7 @@ def _read(root: str, strict: bool = False) -> dict:
 
 
 def _write(root: str, themes: dict) -> None:
+    need_cloud(root)
     _atomic_write(folder(root) / "themes.json", json.dumps({"themes": themes}, ensure_ascii=False, indent=1))
 
 
@@ -129,6 +138,7 @@ def _tidy(root: str, themes: dict, gone: dict) -> None:
 def _entry(root: str, tid: str, pic_name: str, name: str, colors: dict, font_en: str, font_ja: str,
            bg: Optional[tuple], font_files: dict) -> dict:
     """A theme's list entry, its picture and added font files copied into the cloud's themes folder."""
+    need_cloud(root)
     base = folder(root)
     entry = {"name": name, "colors": dict(colors), "font_en": font_en, "font_ja": font_ja, "bg": None,
              "fonts": {}, "saved_at": time.time()}

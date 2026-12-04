@@ -32,7 +32,7 @@ from dataclasses import MISSING, asdict, dataclass, field, fields
 from pathlib import Path
 from typing import Optional
 
-from sync_engine import safe_game_id
+from sync_engine import need_cloud, safe_game_id
 
 APP_DIR_NAME = "IkemenReader"
 OLD_APP_DIR_NAME = "VNLauncher"
@@ -66,6 +66,102 @@ def default_app_dir() -> Path:
     return new
 
 
+PENDING_SESSIONS = "pending_sessions.json"      # sessions whose time read couldn't be written yet (local, per device)
+
+
+def keep_session(app_dir: Path, game_id: str, machine: str, seconds: float, when: float) -> None:
+    """A session's time read couldn't go into the library (the cloud folder didn't answer as the game closed): kept
+    on this computer and added by apply_pending_sessions once it answers - never lost."""
+    f = Path(app_dir) / PENDING_SESSIONS
+    with _PENDING_LOCK:
+        try:
+            items = json.loads(f.read_text("utf-8"))
+            items = items if isinstance(items, list) else []
+        except (OSError, ValueError):
+            items = []
+        items.append({"game": game_id, "machine": machine, "seconds": float(seconds), "when": float(when)})
+        _atomic_write(f, json.dumps(items))
+
+
+def apply_pending_sessions(library: "Library", app_dir: Path) -> int:
+    """Add the kept sessions (keep_session) to the library. Stops at the first that can't be written (still not
+    answering: the rest wait for next time). A game removed meanwhile drops its sessions. Returns how many went in."""
+    f = Path(app_dir) / PENDING_SESSIONS
+    if not library.games_dir.is_dir():
+        return 0                                        # (the cloud folder still isn't answering: nothing is dropped)
+    with _PENDING_LOCK:
+        try:
+            items = json.loads(f.read_text("utf-8"))
+        except (OSError, ValueError):
+            return 0
+        if not isinstance(items, list):
+            items = []
+        done = 0
+        left = list(items)
+        for it in items:
+            try:
+                game = library.get(str(it["game"]))
+                if game is None and library._file(str(it["game"])).exists():
+                    break                               # (there but unreadable just now: try again later)
+                if game is not None:
+                    when = max(float(it["when"]), float(game.last_played or 0))   # (never moves "last read" back)
+                    library.record_session(game.game_id, str(it["machine"]), float(it["seconds"]), when=when)
+                    done += 1
+            except (KeyError, TypeError, ValueError):
+                pass                                    # (damaged entry / game gone: dropped)
+            except OSError:
+                break                                   # (still not answering: keep this one and the rest)
+            left.remove(it)
+        if left:
+            _atomic_write(f, json.dumps(left))
+        else:
+            f.unlink(missing_ok=True)
+        return done
+
+
+_PENDING_LOCK = threading.Lock()
+UNSAVED_NOTES = "unsaved_notes.json"            # notes that couldn't be written yet: {game id: text} (local, per device)
+
+
+def keep_notes(app_dir: Path, game_id: str, text: str) -> None:
+    """A game's notes couldn't go into the library: kept on this computer until apply_unsaved_notes manages it."""
+    with _PENDING_LOCK:
+        notes = unsaved_notes(app_dir)
+        notes[game_id] = text
+        _atomic_write(Path(app_dir) / UNSAVED_NOTES, json.dumps(notes, ensure_ascii=False))
+
+
+def unsaved_notes(app_dir: Path) -> dict:
+    try:
+        d = json.loads((Path(app_dir) / UNSAVED_NOTES).read_text("utf-8"))
+    except (OSError, ValueError):
+        return {}
+    return {k: v for k, v in d.items() if isinstance(k, str) and isinstance(v, str)} if isinstance(d, dict) else {}
+
+
+def apply_unsaved_notes(library: "Library", app_dir: Path) -> int:
+    """Write the kept notes (keep_notes) into the library; what still can't be written stays kept. A game removed
+    meanwhile: its notes stay kept (never thrown away silently). Returns how many were written."""
+    with _PENDING_LOCK:
+        notes = unsaved_notes(app_dir)
+        left, done = dict(notes), 0
+        for gid, text in notes.items():
+            try:
+                library.update(gid, notes=text)
+            except KeyError:
+                continue
+            except OSError:
+                break
+            left.pop(gid)
+            done += 1
+        f = Path(app_dir) / UNSAVED_NOTES
+        if left:
+            _atomic_write(f, json.dumps(left, ensure_ascii=False))
+        else:
+            f.unlink(missing_ok=True)
+        return done
+
+
 def _atomic_write(path: Path, text: str) -> None:
     """Write via a temp file and swap it in (never half-written). If a sync app is holding the file for a
     moment, try again for a few seconds before giving up."""
@@ -90,7 +186,7 @@ _TEXTS: dict[str, dict[str, tuple[int, int, str]]] = {}   # games folder -> {fil
 _TEXTS_LOCK = threading.Lock()
 
 
-def _read_game_files(folder: Path) -> list[str]:
+def _read_game_files(folder: Path) -> list[tuple[str, str]]:
     """The text of every game file in the folder, in name order. A file is read again only when its size or modified
     time changed: a folder listing on Windows already carries both, so nothing is asked about each file - on Google
     Drive's G: every read went through the drive (~1 ms each, seconds while it was busy), and the window did this on
@@ -120,7 +216,7 @@ def _read_game_files(folder: Path) -> list[str]:
         except (OSError, ValueError):
             continue                       # (vanished meanwhile, half-written, not text: skipped like a damaged file)
         fresh[e.name] = (st.st_size, st.st_mtime_ns, text)
-        out.append(text)
+        out.append((e.name, text))
     with _TEXTS_LOCK:
         _TEXTS[key] = fresh
     return out
@@ -471,6 +567,14 @@ class Game:
 
 
 class Library:
+    strict = False          # the program's own library: never write while its folder is missing (MainWindow, vn.py)
+
+    def _write(self, path: Path, text: str) -> None:
+        """Every write into the library: in the program, only while its folder is there (see sync_engine.CloudMissing)."""
+        if self.strict:
+            need_cloud(self.root)
+        _atomic_write(path, text)
+
     def __init__(self, cloud_root: str | Path):
         self.root = Path(cloud_root)
         self.games_dir = self.root / "games"
@@ -490,18 +594,18 @@ class Library:
             return None
 
     def list_games(self) -> list[Game]:
-        games = []
-        seen = set()
-        for text in _read_game_files(self.games_dir):
+        found: dict[str, tuple[bool, Game]] = {}
+        for name, text in _read_game_files(self.games_dir):
             try:
                 g = Game.from_json(text)
             except Exception:  # noqa: BLE001 - unreadable, half-synced or damaged: skip just this one
                 continue
-            if g.game_id in seen:
-                continue           # e.g. a sync app's duplicate copy of the same game file
-            seen.add(g.game_id)
-            games.append(g)
-        return sorted(games, key=lambda g: g.title.lower())
+            # a sync app's duplicate copy of the same game file ("G (1).json" - it sorts BEFORE "G.json"): the game's
+            # own file wins, the one every change is written to (the copy shown, edits seemed not to stick)
+            own = name.casefold() == self._file(g.game_id).name.casefold()
+            if g.game_id not in found or (own and not found[g.game_id][0]):
+                found[g.game_id] = (own, g)
+        return sorted((g for _own, g in found.values()), key=lambda g: g.title.lower())
 
     def find(self, title_or_id: str) -> Optional[Game]:
         key = title_or_id.strip().lower()
@@ -520,7 +624,7 @@ class Library:
         return None
 
     def save(self, game: Game) -> None:
-        _atomic_write(self._file(game.game_id), game.to_json())
+        self._write(self._file(game.game_id), game.to_json())
 
     def _check_title(self, title: str, except_id: str = "") -> str:
         title = title.strip()
@@ -668,6 +772,8 @@ class Library:
             return None
         art = removed.get("art")
         if art:
+            if self.strict:
+                need_cloud(self.root)
             self.art_dir.mkdir(parents=True, exist_ok=True)
             tmp = self.art_dir / (art[0] + ".vnsync.tmp")
             tmp.write_bytes(art[1])
@@ -678,10 +784,10 @@ class Library:
             raw = self._folders_raw()
             if fid not in raw:                       # (it emptied and went: back with its name, sort and order)
                 raw[fid] = entry
-                _atomic_write(self.folders_file, json.dumps(
+                self._write(self.folders_file, json.dumps(
                     {k: {kk: vv for kk, vv in v.items() if vv or kk == "name"} for k, v in raw.items()},
                     indent=2, ensure_ascii=False))
-        _atomic_write(self._file(gid), text)
+        self._write(self._file(gid), text)
         return self.get(gid)
 
     # -- folders (like app folders on a phone: a game is in at most one; empty folders disappear)
@@ -718,7 +824,7 @@ class Library:
             if extra.get("order"):
                 entry["order"] = extra["order"]
             data[fid] = entry
-        _atomic_write(self.folders_file, json.dumps(data, indent=2, ensure_ascii=False))
+        self._write(self.folders_file, json.dumps(data, indent=2, ensure_ascii=False))
 
     def _write_folder_field(self, fid: str, key: str, value) -> None:
         raw = self._folders_raw()
@@ -726,7 +832,7 @@ class Library:
             raise KeyError(fid)
         raw[fid][key] = value
         data = {f: {k: v for k, v in e.items() if k == "name" or v} for f, e in raw.items()}
-        _atomic_write(self.folders_file, json.dumps(data, indent=2, ensure_ascii=False))
+        self._write(self.folders_file, json.dumps(data, indent=2, ensure_ascii=False))
 
     def folder_sort(self, fid: str) -> str:
         """The folder's own sort, or "" when it follows the library's."""
@@ -751,7 +857,7 @@ class Library:
         return [x for x in order if isinstance(x, str)] if isinstance(order, list) else []
 
     def set_library_order(self, order: list[str]) -> None:
-        _atomic_write(self.order_file, json.dumps({"library": [x for x in order if isinstance(x, str)]},
+        self._write(self.order_file, json.dumps({"library": [x for x in order if isinstance(x, str)]},
                                                   indent=1, ensure_ascii=False))
 
     # -- this device's own arrangements (owner, 2026-10-25): This Device / Other Device are views from one computer,
@@ -794,7 +900,7 @@ class Library:
             raise KeyError(slot)
         data = self.view_orders(slot)
         change(data)
-        _atomic_write(path, json.dumps({k: v for k, v in data.items() if v is not None}, indent=1, ensure_ascii=False))
+        self._write(path, json.dumps({k: v for k, v in data.items() if v is not None}, indent=1, ensure_ascii=False))
         return data
 
     def set_view_order(self, slot: str, view: str, order: list[str], fid: str = "") -> None:
@@ -886,6 +992,8 @@ class Library:
         if game is None:
             raise KeyError(game_id)
         src_path = Path(src)
+        if self.strict:
+            need_cloud(self.root)
         self.art_dir.mkdir(parents=True, exist_ok=True)
         dest_name = f"{safe_game_id(game_id)}{src_path.suffix.lower() or '.jpg'}"
         if src_path.resolve() != (self.art_dir / dest_name).resolve():
@@ -963,8 +1071,11 @@ class Library:
                 return (st.st_size, st.st_mtime_ns)
             except OSError:
                 return None
+        # (the other device's own arrangement too: rearranged there, the Other Device view here follows. Not ours:
+        # our own writes would look like news from the other device)
+        other = self._view_file(next((s for s in SLOTS if s != self.slot), "")) if self.slot in SLOTS else None
         return (listing(self.games_dir), listing(self.art_dir), listing(self.root / "saves", deep=True),
-                stamp(self.folders_file), stamp(self.order_file))
+                stamp(self.folders_file), stamp(self.order_file), stamp(other) if other is not None else None)
 
     # -- device slots (safeguard against both computers picking the same number)
     def _devices(self) -> dict:
@@ -983,7 +1094,7 @@ class Library:
     def claim_slot(self, slot: str, computer: Optional[str] = None) -> None:
         d = self._devices()
         d[slot] = {"computer": computer or this_computer(), "seen": time.time()}
-        _atomic_write(self.devices_file, json.dumps(d, indent=2, ensure_ascii=False))
+        self._write(self.devices_file, json.dumps(d, indent=2, ensure_ascii=False))
 
     def known_computers(self) -> set[str]:
         return {v.get("computer") for v in self._devices().values() if v.get("computer")}
@@ -1000,7 +1111,7 @@ class Library:
 
     def claim_discord(self, slot: str) -> None:
         """This device is in use now: the other one's status goes (whoever wrote last wins - no clocks compared)."""
-        _atomic_write(self.discord_file, json.dumps({"device": slot, "at": time.time()}))
+        self._write(self.discord_file, json.dumps({"device": slot, "at": time.time()}))
 
 
 def sort_games(games: list[Game], how: str) -> list[Game]:
@@ -1238,7 +1349,7 @@ def merge_solo(cloud_root: str, machine: str, joins: Optional[dict] = None, app_
         merged = {**rest, **base}
         for v in merged.values():
             v["order"] = [renamed.get(x, x) for x in v["order"]]
-        _atomic_write(C.folders_file, json.dumps(merged, ensure_ascii=False, indent=2))
+        C._write(C.folders_file, json.dumps(merged, ensure_ascii=False, indent=2))
     so, co = S.library_order(), C.library_order()
     if so != co:
         first, second = (so, co) if solo_newer("order.json") else (co, so)

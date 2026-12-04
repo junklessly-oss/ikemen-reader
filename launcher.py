@@ -32,7 +32,7 @@ import detect
 import lnk
 import luna
 import outside
-from library import Game, Library, LocalSettings
+from library import Game, Library, LocalSettings, default_app_dir, keep_session
 from sync_engine import Action, ConflictResolver, SyncEngine, all_made_since, save_folder_problem
 from titles import clean_title, session_title, shared_part, usable_window_title
 
@@ -237,8 +237,29 @@ def _scan() -> list[dict]:
     return out
 
 
+# Programs that are never part of a game, whoever started them: a launcher or .bat that also opens LunaTranslator (or a
+# text hooker, Anki...) made the session wait for that tool to close too - Luna stays open, so the game "never closed"
+# (owner, 2026-12-03: BLACK SHEEP TOWN's "Play BST.exe" -> .bat -> Luna + game + text extractor), and its time counted.
+HELPER_PREFIXES = ("lunatranslator", "lunahost", "lunahook", "textractor", "anki", "magpie", "conhost", "openconsole",
+                   "windowsterminal", "discord", "steam", "explorer", "ikemen reader", "leproc", "localeemulator",
+                   "meikipop")
+
+
+def _is_helper(exe: Optional[str], helper_dirs: tuple = ()) -> bool:
+    """An outside tool, not the game: a known tool's program name, or anything inside a tool folder from Settings."""
+    if not exe:
+        return False
+    name = os.path.basename(exe).lower()
+    if name.startswith(HELPER_PREFIXES):
+        return True
+    if any(part.lower().startswith("frida-") for part in Path(exe).parts[:-1]):
+        return True                         # (Frida's injection helper: %TEMP%\frida-<version>-...\idund.exe)
+    return any(d and _inside(exe, Path(d)) for d in helper_dirs)
+
+
 def _related_processes(root: Optional[psutil.Process], game_dir: Path,
-                       family: Optional[dict[int, float]] = None, since: float = 0.0) -> dict[int, bool]:
+                       family: Optional[dict[int, float]] = None, since: float = 0.0,
+                       helper_dirs: tuple = (), job_pids: Optional[set] = None) -> dict[int, bool]:
     """pid -> "runs from the game folder", for the root process and everything it started (followed
     through parent ids, so a launcher that starts the game and exits straight away is still
     followed, even into another folder), plus anything running from inside the game folder.
@@ -256,19 +277,38 @@ def _related_processes(root: Optional[psutil.Process], game_dir: Path,
         except psutil.Error:
             pass
     procs = _scan()
-    # children of family members started after the launch (start time guards against reused pids)
+    # everything in the launch's job (LaunchJob: Windows adds it, however short-lived the programs in between were),
+    # minus outside tools and whatever they started
+    root_pid = root.pid if root is not None else None
+    if job_pids:
+        by_pid = {i.get("pid"): i for i in procs}
+        for pid in job_pids:
+            info = by_pid.get(pid)
+            if info is None or pid in family or pid == me:
+                continue
+            up, hops, tool = info, 0, False
+            while up is not None and hops < 32:                    # (started by a tool in the job: not the game)
+                if up.get("pid") != root_pid and _is_helper(up.get("exe"), helper_dirs):
+                    tool = True
+                    break
+                up, hops = by_pid.get(up.get("ppid")), hops + 1
+            if not tool:
+                family[pid] = info.get("create_time") or time.time()
+    # children of family members started after the launch (start time guards against reused pids); outside tools
+    # (Luna, a text hooker...) aren't followed, nor is anything they start
     changed = True
     while changed:
         changed = False
         for info in procs:
             pid, ppid, ct = info.get("pid"), info.get("ppid"), info.get("create_time") or 0
-            if pid not in family and ppid in family and ct >= since - 1 and ct >= family[ppid] - 1:
+            if (pid not in family and ppid in family and ct >= since - 1 and ct >= family[ppid] - 1
+                    and not _is_helper(info.get("exe"), helper_dirs)):
                 family[pid] = ct
                 changed = True
     for info in procs:
         pid, exe = info.get("pid"), info.get("exe")
-        if pid == me:
-            continue
+        if pid == me or (pid != root_pid and exe and any(d and _inside(exe, Path(d)) for d in helper_dirs)):
+            continue                               # (by name only when a launcher started it: see above)
         if exe and _inside(exe, game_dir):
             found[pid] = True
         elif pid in family and pid not in found:
@@ -450,6 +490,101 @@ def split_args(args: str) -> list[str]:
         kernel32.LocalFree(ctypes.cast(argv, wintypes.HLOCAL))
 
 
+class LaunchJob:
+    """A Windows job holding everything a launch starts: Windows adds every program the game's launcher starts (and
+    everything those start) by itself, however briefly each one lives. Watching parent ids alone missed BLACK SHEEP
+    TOWN (owner, 2026-12-03): Play BST.exe -> a hidden cmd running a .bat that lives ~0.3 s -> Bst.exe; a busy moment
+    of ours between two looks and the cmd was never seen, so the game wasn't linked to the launch (the session ended
+    after 37 s while it ran on). Programs may still leave the job (breakaway allowed); nothing is ended when we close."""
+
+    def __init__(self):
+        self.handle = None
+        if sys.platform != "win32":
+            return
+        import ctypes
+        from ctypes import wintypes
+        k32 = ctypes.WinDLL("kernel32", use_last_error=True)        # (own copy: argument types don't clash)
+        k32.CreateJobObjectW.restype = wintypes.HANDLE
+        k32.CreateJobObjectW.argtypes = [ctypes.c_void_p, wintypes.LPCWSTR]
+        k32.SetInformationJobObject.argtypes = [wintypes.HANDLE, ctypes.c_int, ctypes.c_void_p, wintypes.DWORD]
+        k32.AssignProcessToJobObject.argtypes = [wintypes.HANDLE, wintypes.HANDLE]
+        k32.QueryInformationJobObject.argtypes = [wintypes.HANDLE, ctypes.c_int, ctypes.c_void_p, wintypes.DWORD,
+                                                  ctypes.c_void_p]
+        k32.CloseHandle.argtypes = [wintypes.HANDLE]
+        self.k32 = k32
+        h = k32.CreateJobObjectW(None, None)
+        if not h:
+            return
+
+        class Basic(ctypes.Structure):
+            _fields_ = [("a", ctypes.c_int64), ("b", ctypes.c_int64), ("LimitFlags", wintypes.DWORD),
+                        ("c", ctypes.c_size_t), ("d", ctypes.c_size_t), ("e", wintypes.DWORD), ("f", ctypes.c_size_t),
+                        ("g", wintypes.DWORD), ("h", wintypes.DWORD)]
+
+        class Extended(ctypes.Structure):
+            _fields_ = [("basic", Basic), ("io", ctypes.c_uint64 * 6), ("p1", ctypes.c_size_t),
+                        ("p2", ctypes.c_size_t), ("p3", ctypes.c_size_t), ("p4", ctypes.c_size_t)]
+        ext = Extended()
+        ext.basic.LimitFlags = 0x800                                 # BREAKAWAY_OK (and no kill-on-close)
+        k32.SetInformationJobObject(h, 9, ctypes.byref(ext), ctypes.sizeof(ext))
+        self.handle = h
+
+    def add(self, process_handle) -> bool:
+        return bool(self.handle) and bool(self.k32.AssignProcessToJobObject(self.handle, process_handle))
+
+    def pids(self) -> set:
+        """The programs in the job right now."""
+        if not self.handle:
+            return set()
+        import ctypes
+        n = 512
+        buf = (ctypes.c_size_t * (n + 1))()                          # 2 counts (one size_t) + the ids
+        if not self.k32.QueryInformationJobObject(self.handle, 3, buf, ctypes.sizeof(buf), None):
+            return set()
+        listed = ctypes.cast(buf, ctypes.POINTER(ctypes.c_uint32))[1]
+        return {int(buf[1 + i]) for i in range(min(listed, n))}
+
+    def close(self) -> None:
+        if self.handle:
+            self.k32.CloseHandle(self.handle)
+            self.handle = None
+
+
+def _resume(proc) -> None:
+    """Resume a program started paused (CREATE_SUSPENDED) - whatever else failed, it must never stay paused."""
+    import ctypes
+    try:
+        nt = ctypes.WinDLL("ntdll")
+        nt.NtResumeProcess.argtypes = [ctypes.c_void_p]
+        if nt.NtResumeProcess(ctypes.c_void_p(int(proc._handle))) == 0:
+            return
+    except Exception:  # noqa: BLE001
+        pass
+    try:
+        psutil.Process(proc.pid).resume()
+    except Exception:  # noqa: BLE001
+        pass
+
+
+def _start_in_job(cmd: list[str], cwd: str, job: Optional[LaunchJob]):
+    """_start, with the program put into `job` before it can start anything (started paused, added, resumed)."""
+    if job is None or not job.handle or sys.platform != "win32":
+        return _start(cmd, cwd)
+    try:
+        proc = outside.popen(cmd, cwd=cwd, creationflags=0x4)       # CREATE_SUSPENDED
+    except OSError as e:
+        if getattr(e, "winerror", None) == 740:
+            return None, _start_elevated(cmd, cwd)                   # (admin: through the prompt, no job)
+        raise
+    try:
+        job.add(int(proc._handle))
+    except Exception:  # noqa: BLE001 - followed by parent ids as before
+        pass
+    finally:
+        _resume(proc)
+    return proc, None
+
+
 def _start(cmd: list[str], cwd: str):
     """(Popen, pid): start normally; if Windows says the program needs administrator rights, start it
     through the permission prompt instead (then there's no Popen, only the process id)."""
@@ -569,6 +704,33 @@ def _wait_for_an_exit(pids, seconds: float, clock: Optional["_ExactClock"] = Non
 # the session "ended" at once). A look is cheap now (asked through Windows directly, letting go of Python).
 STARTUP_POLL = 0.03
 TITLE_EVERY = 0.5               # window titles are looked at this often while the game runs (see run())
+# A launcher that stays after the game closed (BLACK SHEEP TOWN's Play BST.exe stayed ~100 s): once every window of the
+# launch is gone for this long and what's left is windowless and wasn't started by anything that had a window (so not
+# a game hidden in the tray, nor a game its launcher is still handing over to), the session is over. The time read
+# stops where the last window went.
+LINGER_S = 5.0
+# A launch that hasn't shown a window yet can't have been read yet: if everything ends before one, it may be handing
+# over through another program (a game that restarts itself through Steam / DMM, which may first have to start) -
+# wait this long for the game to come back (in its folder or the launch's job) instead of the usual grace.
+HANDOVER_S = 30.0
+
+
+def _lingering(found, windowed: set, parent_of: dict, last_window: Optional[float], newest_join: float,
+               now: float) -> bool:
+    """Only a lingering launcher is left (see LINGER_S). newest_join = when the newest of the programs left joined the
+    launch: one that joined after the last window went may be the game restarting itself (some VNs do after a display
+    setting change) and slow to show its window - then it isn't over."""
+    if not windowed or last_window is None or now - last_window < LINGER_S or newest_join >= last_window:
+        return False
+    for pid in found:
+        if pid in windowed:
+            return False                    # (it had a window: a game minimised to the tray, a launcher's menu...)
+        up, hops = parent_of.get(pid), 0
+        while up is not None and hops < 32:
+            if up in windowed:
+                return False                # (started by the game or its launcher's window: still its business)
+            up, hops = parent_of.get(up), hops + 1
+    return True
 
 
 @dataclass
@@ -583,7 +745,7 @@ class RunInfo:
 def run(cmd: Optional[list[str]], game_dir: Path, track_root: bool = True, poll: float = 1.0,
         grace: float = 2.0, startup_wait: float = 90.0, cwd: Optional[Path] = None,
         stop: Callable[[], bool] = lambda: False, force: Callable[[], bool] = lambda: False,
-        on_found: Callable[[], None] = lambda: None) -> RunInfo:
+        on_found: Callable[[], None] = lambda: None, helper_dirs: tuple = (), handover: float = 0.0) -> RunInfo:
     """Run cmd and block until the game (and anything it spawned) has finished.
     track_root=False: the started program isn't the game (Luna) - only the game folder counts,
     and we wait up to startup_wait seconds for the game to show up.
@@ -593,7 +755,13 @@ def run(cmd: Optional[list[str]], game_dir: Path, track_root: bool = True, poll:
     Playtime only counts time the PC was awake (a long gap between checks = sleep/hibernate)."""
     launched_at = time.time()
     clock = _ExactClock(not_before=launched_at)          # nothing from before Play counts
-    proc, pid = _start(cmd, str(cwd or game_dir)) if cmd else (None, None)
+    job = LaunchJob() if cmd and track_root else None    # (Luna's launches: the game is found by its folder)
+    try:
+        proc, pid = _start_in_job(cmd, str(cwd or game_dir), job) if cmd else (None, None)
+    except BaseException:
+        if job is not None:
+            job.close()
+        raise
     if (proc or pid) and track_root:
         clock.track([proc.pid if proc else pid])      # at once: a launcher may hand over and exit instantly
     root = None
@@ -610,10 +778,16 @@ def run(cmd: Optional[list[str]], game_dir: Path, track_root: bool = True, poll:
     was_found = False
     titles: Counter = Counter()
     titles_at = 0.0                                      # when window titles were last looked at
+    windowed: set = set()                                # programs of the launch seen with a window
+    parent_of: dict = {}                                 # pid -> parent pid (remembered: parents may be gone)
+    last_window: Optional[float] = None                  # when a window of the launch was last seen
+    joined: dict = {}                                    # pid -> when it joined the launch
+    linger_trim = 0.0
     while True:
         if proc:
             proc.poll()  # reap the root process if it has already exited
-        found = _related_processes(root, game_dir, family, launched_at)
+        found = _related_processes(root, game_dir, family, launched_at, helper_dirs,
+                                   job.pids() if job is not None else None)
         clock.track(found)
         clock.sample()
         now = time.monotonic()
@@ -640,15 +814,34 @@ def run(cmd: Optional[list[str]], game_dir: Path, track_root: bool = True, poll:
                     for t in wins.get(pid, []):
                         if usable_window_title(t):
                             titles[t] += (2 if from_folder else 1) * weight
+                    if wins.get(pid):
+                        windowed.add(pid)
+                        last_window = now
+            for pid in found:
+                joined.setdefault(pid, now)
+                if pid not in parent_of and pid in _DETAILS:
+                    parent_of[pid] = _DETAILS[pid][0]
+            newest = max(joined[p] for p in found)
+            if _lingering(found, windowed, parent_of, last_window, newest, now):
+                linger_trim = now - last_window
+                break
         elif first_seen is None:
             if now - start > startup_wait or not cmd:
+                if job is not None:
+                    job.close()
                 return RunInfo(0, "", started=False)
             if stop():
+                if job is not None:
+                    job.close()
                 return RunInfo(0, "", started=False, cancelled=True)
             if not track_root and proc and proc.returncode not in (None, 0):
+                if job is not None:
+                    job.close()
                 return RunInfo(0, "", started=False, helper_failed=True)   # Luna crashed: don't wait 90 s
-        elif now - last_seen > grace:
+        elif now - last_seen > (grace if windowed or not handover else max(grace, handover)):
             break
+        elif not windowed and handover and now - last_seen > grace and stop():
+            break                               # (Stop pressed while waiting for a hand-over: don't wait on)
         prev = now
         if found:
             if force():
@@ -663,6 +856,8 @@ def run(cmd: Optional[list[str]], game_dir: Path, track_root: bool = True, poll:
             time.sleep(STARTUP_POLL if now - start < 3 else 0.25)
         else:
             time.sleep(min(poll, STARTUP_POLL) if now - start < 3 else poll)   # waiting for it to appear
+    if job is not None:
+        job.close()                         # (closing it ends nothing: no kill-on-close)
     title = session_title(titles)           # (a title that kept changing: only the part that stayed the same)
     if track_root and cmd:
         active += (first_seen or start) - start        # time before the first check counts too
@@ -673,7 +868,8 @@ def run(cmd: Optional[list[str]], game_dir: Path, track_root: bool = True, poll:
         exact = None
     finally:
         clock.close()
-    return RunInfo(exact if exact is not None else active, title)   # (the estimate only where Windows can't say)
+    seconds = exact if exact is not None else active            # (the estimate only where Windows can't say)
+    return RunInfo(max(0.0, seconds - linger_trim), title)
 
 
 @dataclass
@@ -719,7 +915,8 @@ def play(game: Game, settings: LocalSettings, library: Library, engine: Optional
          poll: float = 1.0, grace: float = 2.0,
          on_phase: Callable[[str], None] = lambda phase: None,
          without: tuple[str, ...] = (), watch: bool = False,
-         stop: Callable[[], bool] = lambda: False, force: Callable[[], bool] = lambda: False) -> PlayResult:
+         stop: Callable[[], bool] = lambda: False, force: Callable[[], bool] = lambda: False,
+         app_dir: Optional[Path] = None, handover: float = 0.0) -> PlayResult:
     """Sync saves down, run the game (through Luna / Locale Emulator if ticked), sync saves back up,
     record playtime and "last played". on_phase is told "syncing", "starting" (waiting for the game to
     appear), "playing" and "done". stop/force: the Stop button (see run()).
@@ -775,7 +972,9 @@ def play(game: Game, settings: LocalSettings, library: Library, engine: Optional
     status("status.launching")
     on_phase("starting")
     started_at = time.time()
-    waiting = dict(stop=stop, force=force, on_found=lambda: on_phase("playing"))
+    # (Luna's / Locale Emulator's folders from Settings: never part of the game, even when a launcher opens them)
+    tools = tuple(str(Path(p).parent) for p in (settings.luna_path, settings.le_path, settings.anki_path) if p)
+    waiting = dict(stop=stop, force=force, on_found=lambda: on_phase("playing"), helper_dirs=tools, handover=handover)
     try:
         if watch:
             info = run(None, game_dir, poll=poll, grace=grace, **waiting)
@@ -830,7 +1029,16 @@ def play(game: Game, settings: LocalSettings, library: Library, engine: Optional
             except (OSError, ValueError):
                 result.message = "sync.failed"   # playtime is still recorded; it uploads next time
         try:
-            library.record_session(game.game_id, machine, seconds)
+            try:
+                library.record_session(game.game_id, machine, seconds)
+            except (OSError, KeyError) as e:
+                # the cloud folder didn't answer (or the game's file couldn't be read just then): the time read is kept
+                # here and added once it can be (it used to be lost; a game really removed drops it then)
+                try:
+                    keep_session(app_dir or default_app_dir(), game.game_id, machine, seconds, time.time())
+                except OSError:
+                    pass
+                raise OSError("session kept for later") from e
             fresh = library.get(game.game_id)
             t = clean_title(info.window_title) if info.window_title else ""
             if fresh and t and fresh.auto_title and t != fresh.auto_title:

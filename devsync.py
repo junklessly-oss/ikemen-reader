@@ -113,6 +113,8 @@ def publish(settings: LocalSettings, computer: str, font_files: dict[str, str]) 
 
 
 def _publish(settings: LocalSettings, computer: str, font_files: dict[str, str]) -> None:
+    from sync_engine import need_cloud
+    need_cloud(settings.cloud_root)
     _tidy_folders(settings.cloud_root, settings.machine_name, computer)
     d = device_dir(settings.cloud_root, settings.machine_name)
     d.mkdir(parents=True, exist_ok=True)

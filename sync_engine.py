@@ -245,6 +245,19 @@ def _mirror_map(src: dict[str, Path], dst: Path, dst_files: dict[str, Path]) -> 
             d = d.parent
 
 
+class CloudMissing(FileNotFoundError):
+    """The cloud folder itself isn't there right now (Google Drive not running, or stalled: it then answers "no such
+    folder" for a while - 2026-10-20). Nothing is written then: writing would build a NEW folder of that name, which
+    Google Drive keeps beside the real one (Drive allows two folders with one name) - and a sync would see an empty
+    cloud and upload over the other device's newer saves once the real folder answered again."""
+
+
+def need_cloud(root) -> None:
+    """Raise CloudMissing unless the cloud folder is there (call before writing anything into it)."""
+    if not root or not Path(root).is_dir():
+        raise CloudMissing(f"the cloud folder isn't available: {root}")
+
+
 class UnsafeSaveFolder(ValueError):
     """The save folder would be dangerous to sync: reason is an i18n key."""
 
@@ -351,6 +364,13 @@ class SyncEngine:
         key = (_norm(self.cloud_root), safe_game_id(game_id).casefold())
         with _LOCKS_GUARD:
             return _LOCKS.setdefault(key, threading.RLock())
+
+    def _need_cloud(self, game_id: str) -> None:
+        """Refuse to sync a game this device has synced before while the cloud folder is missing: it was there, so
+        it's Google Drive not answering (see CloudMissing), not an empty cloud. (Never synced: a first setup may
+        still make the folder.)"""
+        if not self.cloud_root.is_dir() and self._load_base(game_id) is not None:
+            raise CloudMissing(f"the cloud folder isn't available: {self.cloud_root}")
 
     # -- paths
     def cloud_dir(self, game_id: str) -> Path:
@@ -484,6 +504,7 @@ class SyncEngine:
     def _sync(self, game_id: str, local_dir: str | Path, registry_key: str,
               on_conflict: Optional[ConflictResolver], allow_pull: bool) -> SyncResult:
         local_dir = _check_local_dir(local_dir, self.cloud_root)
+        self._need_cloud(game_id)
         local = self._local_files(game_id, local_dir, registry_key)
         cloud = self._cloud_files(game_id)
         local_fp, cloud_fp = _fingerprint_map(local), _fingerprint_map(cloud)
@@ -537,6 +558,7 @@ class SyncEngine:
         other one did (what's replaced is backed up, as always). Never asks: saves changed on both sides
         are left alone and reported as CONFLICT for the owner to decide. Returns what it did."""
         local_dir = _check_local_dir(local_dir, self.cloud_root)
+        self._need_cloud(game_id)
         with self._lock(game_id):
             local = self._local_files(game_id, local_dir, registry_key)
             action = self.decide(_fingerprint_map(local), _fingerprint_map(self._cloud_files(game_id)),
@@ -569,6 +591,7 @@ class SyncEngine:
         """Put a backup back on this machine and upload it. The current saves are backed up first,
         so a restore can itself be undone."""
         local_dir = _check_local_dir(local_dir, self.cloud_root)
+        self._need_cloud(game_id)
         with self._lock(game_id):
             src = _files(self._backup_root(game_id) / backup_name)
             if not src:

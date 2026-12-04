@@ -32,7 +32,7 @@ from PySide6.QtGui import (QCursor, QTextCursor, QPalette, QTextOption, QTextLay
 from PySide6.QtWidgets import (QAbstractScrollArea, QScrollArea, QTextBrowser, QAbstractItemView, QApplication, QButtonGroup, QGraphicsOpacityEffect, QCheckBox, QComboBox,
                                QDialog, QFileDialog, QFrame, QGridLayout, QHBoxLayout, QLabel,
                                QLineEdit, QListWidget, QListWidgetItem, QMainWindow, QMenu, QTextEdit, QStackedWidget,
-                               QProgressBar, QPushButton, QRadioButton, QSizePolicy, QSlider, QStyle,
+                               QProgressBar, QPushButton, QRadioButton, QSizePolicy, QSlider, QSpacerItem, QStyle,
                                QProxyStyle, QStatusBar, QStyledItemDelegate, QStyleOption, QStyleOptionButton, QStyleOptionViewItem, QVBoxLayout,
                                QStyleOptionFrame, QWidget)
 
@@ -55,7 +55,7 @@ from i18n import tr
 import detect
 import launcher
 from launcher import PlayResult, finish_first_play, play, warm_up
-from library import (SLOT_NUMBER, SLOTS, STATUSES, Game, Library, LocalSettings, MachinePaths,
+from library import (PENDING_SESSIONS, UNSAVED_NOTES, apply_pending_sessions, apply_unsaved_notes, keep_notes, unsaved_notes, SLOT_NUMBER, SLOTS, STATUSES, Game, Library, LocalSettings, MachinePaths,
                      default_app_dir, load_local_settings, other_slot, save_local_settings,
                      matches_names, matches_search, solo_dir, sort_games, start_solo_library, this_computer,
                      backup_solo_library, merge_solo, solo_joins)
@@ -93,7 +93,7 @@ def _reverse(hex_colour: str) -> str:
 # light mode: every grey mirrored, so the same contrasts and "vibe", just reversed
 LIGHT = {k: _reverse(v) for k, v in DARK.items()}
 LIGHT["danger"] = "#B5413E"                      # a red that reads on light grey
-APP_VERSION = "3.0.0"
+APP_VERSION = "3.0.1"
 BASE_LIGHTS = {"green": "#6FBF73", "blue": "#6FA8DC", "amber": "#E0B252", "red": "#E0605B", "grey": "#8C8C8C",
                "lavender": "#A98BD9", "yellow": "#E6D95A"}    # (yellow: a pale lemon, kept clear of the golden amber)
 # folder lights: one slice per colour inside, most important first (clockwise from 12 o'clock)
@@ -2417,10 +2417,18 @@ class StatusChecker(QThread):
     def __init__(self, engine: SyncEngine, games: list[Game], machine: str, skip: set):
         super().__init__()
         self.engine, self.games, self.machine, self.skip = engine, games, machine, set(skip)
+        self.stopping = False
+
+    def stop(self) -> None:
+        """Closing: finish the game being checked (each sync is whole on its own), skip the rest - they're checked
+        again next start. (Closing during the start-up check used to wait for all of it: ~8 s.)"""
+        self.stopping = True
 
     def run(self) -> None:
         states, uploaded, downloaded = {}, [], []
         for g in self.games:
+            if self.stopping:
+                return
             try:
                 s = sync_state(self.engine, g, self.machine)
                 if s in ("push", "pull") and g.game_id not in self.skip:
@@ -2503,7 +2511,8 @@ class PlayWorker(QThread):
         try:
             r = play(self.game, self.settings, self.library, self.engine, on_conflict=self._ask,
                      status=self.status.emit, on_phase=self.phase.emit, without=self.without, watch=self.watch,
-                     stop=lambda: self._take(self.stop_pressed), force=lambda: self._take(self.force_close))
+                     stop=lambda: self._take(self.stop_pressed), force=lambda: self._take(self.force_close),
+                     handover=launcher.HANDOVER_S)
         except Exception as e:  # noqa: BLE001 - never let a surprise kill the thread silently
             r = PlayResult(False, "play.couldnt_start")
             r.window_title = str(e)
@@ -6624,6 +6633,7 @@ class TrashButton(QPushButton):
     HOVER_SCALE, HOT_SCALE = 1.08, 1.2
     WIGGLE_DEG, WIGGLE_HZ, WIGGLE_S = 9.0, 7.0, 0.5       # the one-off wiggle on mouse over
     ROCK_DEG, ROCK_HZ = 6.0, 4.5                           # the steady rocking while a game is held over it
+    CENTRE_PIVOT = False                                   # (a bin rocks round its base)
 
     def __init__(self):
         super().__init__(objectName="trash")
@@ -6693,9 +6703,12 @@ class TrashButton(QPushButton):
         self._scale += (target - self._scale) * min(1.0, dt * 14)          # ease towards the target size
         if abs(target - self._scale) < 0.0002:     # (the last step invisible: 0.002 jumped a box's edges ~0.2 px)
             self._scale = target
-        if self._scale == target and not self._hot and self._wiggle_from < 0:
+        if self._scale == target and self._settled():
             self._timer.stop()                                              # still: stop redrawing
         self.update()
+
+    def _settled(self) -> bool:
+        return not self._hot and self._wiggle_from < 0
 
     def _rest_opacity(self) -> float:
         return 0.85
@@ -6711,6 +6724,12 @@ class TrashButton(QPushButton):
             p.setOpacity(rest + (1 - rest) * max(0.0, min(1.0, (self._scale - 1.0) / (self.HOVER_SCALE - 1.0))))
         s = self.ICON * self._scale
         lift = (self._scale - 1.0) * 10                         # rises a little as it grows
+        if self.CENTRE_PIVOT:                                   # (turns round its middle: the refresh arrows)
+            p.translate(QPointF(self.width() / 2, self.height() / 2 - lift))
+            p.rotate(self._angle(time.monotonic()) if self._live() else 0.0)
+            p.drawPixmap(QRectF(-s / 2, -s / 2, s, s), self._icon, QRectF(self._icon.rect()))
+            p.end()
+            return
         base = QPointF(self.width() / 2, (self.height() + self.ICON) / 2 - lift)
         p.translate(base)
         p.rotate(self._angle(time.monotonic()) if self._live() else 0.0)
@@ -6757,6 +6776,59 @@ class BookmarkButton(TrashButton):
     def leaveEvent(self, ev) -> None:
         super().leaveEvent(ev)
         self.set_hot(False)
+
+
+class RefreshButton(TrashButton):
+    """Check both devices now (Refresh.png, recoloured with the theme, no button box; Both Devices only). Moves
+    like the bookmark and trash: rises, grows and nudges on mouse over. While the check runs the arrows turn round
+    their middle; once it's done they finish the turn they're on and come to rest upright."""
+    CENTRE_PIVOT = True
+    SPIN_S = 0.9                                       # one full turn while checking
+    MIN_TURNS = 1                                      # a quick check still shows one whole turn
+
+    def __init__(self):
+        super().__init__()
+        self.setObjectName("refresh")
+        self.setAcceptDrops(False)
+        self.busy = False
+        self._spin_from = -1.0                         # when the turning started (-1 = still)
+        self._stop_at = -1.0                           # when the current turn ends upright (-1 = keep turning)
+
+    def refresh_icon(self) -> None:
+        self._icon = QPixmap.fromImage(themed_image("Refresh.png", self.ICON * 3))
+        self.update()
+
+    def set_busy(self, on: bool) -> None:
+        now = time.monotonic()
+        if on:
+            if self._spin_from < 0 or self._stop_at >= 0:
+                if self._spin_from < 0:
+                    self._spin_from = now
+                self._stop_at = -1.0
+            self.busy = True
+            self._wiggle_from = -1.0
+        elif self.busy:
+            self.busy = False
+            if self._spin_from >= 0:                   # finish the turn it's on (at least MIN_TURNS in all)
+                turns = max(self.MIN_TURNS, math.ceil((now - self._spin_from) / self.SPIN_S))
+                self._stop_at = self._spin_from + turns * self.SPIN_S
+        self._animate()
+
+    def _settled(self) -> bool:
+        return super()._settled() and self._spin_from < 0
+
+    def _angle(self, now: float) -> float:
+        if self._spin_from >= 0:
+            if self._stop_at >= 0 and now >= self._stop_at:
+                self._spin_from = self._stop_at = -1.0       # upright again: still
+                return 0.0
+            return 360.0 * ((now - self._spin_from) / self.SPIN_S % 1.0)
+        return super()._angle(now)
+
+    def enterEvent(self, ev) -> None:
+        super().enterEvent(ev)
+        if self._spin_from >= 0:
+            self._wiggle_from = -1.0                   # (already turning: no nudge on top)
 
 
 class BoxZone:
@@ -10760,6 +10832,8 @@ class MainWindow(KeepsTitleBar, TaskOwner, QMainWindow):
         self.edit_btn = QPushButton()
         self.edit_btn.clicked.connect(lambda: self.edit_game(self.bar_game()) if self._bar_shows_running()
                                       else self.edit_selected())
+        self.refresh_btn = RefreshButton()
+        self.refresh_btn.clicked.connect(self._refresh_now)
         self.bookmark_btn = BookmarkButton()
         self.bookmark_btn.clicked.connect(self._toggle_bookmarks)
         self.trash_btn = TrashButton()
@@ -10776,6 +10850,10 @@ class MainWindow(KeepsTitleBar, TaskOwner, QMainWindow):
         tail.addWidget(self.bookmark_btn)
         tail.addSpacing(2)
         tail.addWidget(self.trash_btn)
+        self._refresh_gap = QSpacerItem(2, 0, QSizePolicy.Fixed, QSizePolicy.Minimum)
+        tail.addItem(self._refresh_gap)               # trash | refresh: the same gap as bookmark | trash (owner's order)
+        tail.addWidget(self.refresh_btn)             # (Both Devices only: hidden with its gap on My Device)
+        self._tail = tail
         dl.addLayout(tail)
         root.addWidget(self.details)
         self._fader = BarFader(self.details)       # the bar's one cross-fade (on top of everything in it)
@@ -10874,6 +10952,7 @@ class MainWindow(KeepsTitleBar, TaskOwner, QMainWindow):
         self.settings_btn.refresh_icon()
         self.trash_btn.refresh_icon()
         self.bookmark_btn.refresh_icon()
+        self.refresh_btn.refresh_icon()
         if not held:
             self.setWindowIcon(app_icon())
         self._style_scrollbar()
@@ -10905,6 +10984,7 @@ class MainWindow(KeepsTitleBar, TaskOwner, QMainWindow):
         self.back_btn.setText(tr("folder.back"))
         self.back_btn.setToolTip(tr("folder.back_tip"))
         self.trash_btn.setToolTip(tr("bar.trash_tip"))
+        self.refresh_btn.setToolTip(tr("bar.refresh_tip"))
         self.bookmark_btn.set_on(self.settings.show_bookmarks)
         self.bookmark_btn.setToolTip(tr("bar.bookmarks_hide" if self.settings.show_bookmarks else "bar.bookmarks_show"))
         self.stats_btn.setText(tr("top.hide_stats" if self.settings.show_stats else "top.show_stats"))
@@ -10991,12 +11071,14 @@ class MainWindow(KeepsTitleBar, TaskOwner, QMainWindow):
                 except OSError as e:
                     report_failure(self, e)
             self.library = Library(settings.library_root)
+            self.library.strict = True                       # (never writes while its folder is missing)
             self.engine = None
         else:
             back_from_solo = before is not None and before.solo
             if back_from_solo:
                 self._merge_from_solo(settings)
             self.library = Library(settings.cloud_root)
+            self.library.strict = True                       # (never rebuilds a cloud folder Google Drive lost for a moment)
             self.library.slot = settings.machine_name        # (This Device / Other Device arrangements: kept per device)
             self.engine = SyncEngine(settings.cloud_root, self.app_dir, computers=self.library.known_computers)
             try:
@@ -11117,6 +11199,7 @@ class MainWindow(KeepsTitleBar, TaskOwner, QMainWindow):
         self.sync_light.setVisible(not solo)
         self.sync_label.setVisible(not solo)
         self.d_sync.setVisible(not solo)
+        self._show_refresh(not solo)
         self.d_stats.LEAD = 0 if solo else StatsLine.LEAD
         self.d_stats.setMinimumHeight(self.d_sync.sizeHint().height())   # (the bar keeps its height: no 3rd row)
         self.d_stats.updateGeometry()
@@ -11150,6 +11233,7 @@ class MainWindow(KeepsTitleBar, TaskOwner, QMainWindow):
             self.sync_light.setVisible(not solo)
             self.sync_label.setVisible(not solo)
             self.d_sync.setVisible(not solo)
+            self._show_refresh(not solo)
             self.d_stats.LEAD = 0 if solo else StatsLine.LEAD
             self.d_stats.setMinimumHeight(self.d_sync.sizeHint().height())
             self.d_stats.updateGeometry()
@@ -11586,6 +11670,7 @@ class MainWindow(KeepsTitleBar, TaskOwner, QMainWindow):
         """quiet: a routine background re-check - the top bar doesn't flash "Syncing" for it."""
         if self.settings.solo:
             self.sync_states = {gid: "synced" for gid in self.games}   # (nothing syncs on a solo device)
+            self._apply_pending()
             return
         if self._mode_anim is not None:
             self._check_after_mode = True          # (after the switch's fade: checking saves alongside made it stutter)
@@ -11609,8 +11694,23 @@ class MainWindow(KeepsTitleBar, TaskOwner, QMainWindow):
         self._update_details()
         self._update_sync_label()
 
+    def _apply_pending(self) -> None:
+        """Time read kept on this computer while the cloud folder didn't answer (library.keep_session): added now,
+        in the background."""
+        if not (self.app_dir / PENDING_SESSIONS).is_file() and not (self.app_dir / UNSAVED_NOTES).is_file():
+            return
+        lib = self.library
+
+        def done(n: int) -> None:
+            if n and lib is self.library:
+                self._own_change()                  # (our own change: not news from the other device)
+                self.refresh_soon(keep_files=True)
+        self._run(lambda: apply_pending_sessions(lib, self.app_dir) + apply_unsaved_notes(lib, self.app_dir),
+                  done, lambda _e: None)
+
     def _sync_checked(self, states: dict, uploaded: list, downloaded: list) -> None:
         self.sync_states = dict(states)
+        self._apply_pending()
         if uploaded:                                # our own upload: not a change from the other device
             try:
                 self._live_sig = self.library.change_signature()
@@ -11618,8 +11718,11 @@ class MainWindow(KeepsTitleBar, TaskOwner, QMainWindow):
                 pass
         notes = ([tr("status.startup_uploaded", games=i18n.games_list(uploaded))] if uploaded else []) + \
                 ([tr("status.auto_downloaded", games=i18n.games_list(downloaded))] if downloaded else [])
+        asked, self._refresh_asked = self._refresh_asked and not self._recheck, self._refresh_asked and self._recheck
         if notes:
             self.statusBar().showMessage("  ".join(notes), 10000)
+        elif asked and not any(s == "conflict" for s in states.values()):
+            self.statusBar().showMessage(tr("status.up_to_date"), 4000)    # (refresh button: say it looked)
         self._lights_changed()
         self._update_details()
         self._update_sync_label()
@@ -12385,6 +12488,34 @@ class MainWindow(KeepsTitleBar, TaskOwner, QMainWindow):
         self.grid.viewport().update()
         self._update_details()
 
+    def _show_refresh(self, on: bool) -> None:
+        """The refresh button (with its gap) only on Both Devices: My Device has nothing to sync."""
+        self.refresh_btn.setVisible(on)
+        self._refresh_gap.changeSize(2 if on else 0, 0, QSizePolicy.Fixed, QSizePolicy.Minimum)
+        self._tail.invalidate()
+
+    def _refresh_now(self) -> None:
+        """The refresh button: read the library again, check every game's saves (syncing what's safe, as at start)
+        and look for a new version of the program. The arrows turn until the save check is done."""
+        if self.settings.solo:
+            return
+        self._refresh_asked = True
+        self._conflicts_snoozed = set()             # (asked for: conflicts are offered again)
+        self.refresh_btn.set_busy(True)
+        self.refresh_soon(keep_files=True)
+        self._check_sync()
+        if not self._update_asked:
+            self._check_for_update()
+        if not (self.checker is not None and self.checker.isRunning()):
+            self._refresh_done()                    # (nothing to check: a short turn and done)
+
+    _refresh_asked = False                          # the save check running was asked for with the refresh button
+
+    def _refresh_done(self) -> None:
+        if self.refresh_btn.busy and not (self.checker is not None and self.checker.isRunning()) \
+                and not self._recheck:
+            self.refresh_btn.set_busy(False)
+
     def _toggle_bookmarks(self) -> None:
         """The bookmark button: show / hide the reading-status ribbons on the covers."""
         self.settings.show_bookmarks = not self.settings.show_bookmarks
@@ -12512,6 +12643,7 @@ class MainWindow(KeepsTitleBar, TaskOwner, QMainWindow):
             "status": (ds, (self._status_box_shown(), ds.currentIndex(), ds.blank)),
             "saves": (self.saves_btn, btn(self.saves_btn)),
             "edit": (self.edit_btn, btn(self.edit_btn)),
+            "refresh": (self.refresh_btn, btn(self.refresh_btn)),
             "bookmark": (self.bookmark_btn, btn(self.bookmark_btn)),
             "trash": (self.trash_btn, btn(self.trash_btn)),
         }
@@ -12874,6 +13006,7 @@ class MainWindow(KeepsTitleBar, TaskOwner, QMainWindow):
 
     def _update_sync_label(self) -> None:
         """The one-line status in the top bar. Details (device, cloud folder) live in Settings."""
+        self._refresh_done()
         if self._bars_later("sync", self._update_sync_label):
             return
         checking = self.checker is not None and self.checker.isRunning() and not self._quiet_check
@@ -14629,8 +14762,10 @@ class MainWindow(KeepsTitleBar, TaskOwner, QMainWindow):
         g = self.games.get(gid)
         if g is None or self.findChild(DimLayer) is not None:
             return
-        layer = NotesLayer(self, g.title, g.notes, lambda text, wait=False: self._save_notes(gid, text, wait))
-        if gid in self._notes_saving or gid in self._notes_queue:
+        kept = unsaved_notes(self.app_dir).get(gid)  # (couldn't be written to the cloud yet: the newest there is)
+        layer = NotesLayer(self, g.title, g.notes if kept is None else kept,
+                           lambda text, wait=False: self._save_notes(gid, text, wait))
+        if gid in self._notes_saving or gid in self._notes_queue or kept is not None:
             return                                   # (what's in memory is the newest: it's being written)
         library = self.library
 
@@ -14669,6 +14804,14 @@ class MainWindow(KeepsTitleBar, TaskOwner, QMainWindow):
 
         def failed(e) -> None:
             finished()
+            if isinstance(e, OSError):
+                try:                                 # kept on this computer, written once the cloud answers again
+                    keep_notes(self.app_dir, gid, text)
+                    if gid not in self._notes_saving:
+                        message(self, tr("notes.kept"))
+                    return
+                except OSError:
+                    pass
             if gid not in self._notes_saving:
                 # (KeyError: the other device removed the game meanwhile)
                 message(self, tr("notes.gone") if isinstance(e, KeyError) else tr("notes.failed", error=e))
@@ -14683,8 +14826,13 @@ class MainWindow(KeepsTitleBar, TaskOwner, QMainWindow):
         for gid, text in queue.items():
             try:
                 self.library.update(gid, notes=text)
-            except (KeyError, OSError):
+            except KeyError:
                 pass
+            except OSError:
+                try:
+                    keep_notes(self.app_dir, gid, text)    # (written next time the cloud answers)
+                except OSError:
+                    pass
 
     def _own_change(self) -> None:
         """Note the library as it is after a change made here, so the live check doesn't take it for news
@@ -14994,7 +15142,14 @@ class MainWindow(KeepsTitleBar, TaskOwner, QMainWindow):
                 backup_solo_library(self.app_dir)     # (a solo library lives on one disk only)
             except OSError:
                 pass
+        self.hide()                       # gone from the screen at once; the rest finishes unseen
+        server = getattr(self, "instance_server", None)
+        if server is not None:
+            server.close()                # (a new start now waits for this copy to end instead of asking it)
+        if self.exit_guard_s:
+            mark_closing()                # (a new start meanwhile waits for this copy instead of calling it stuck)
         if self.checker:
+            self.checker.stop()           # (the game it's on finishes; the rest are checked next start)
             self.checker.wait(5000)       # (it may be uploading saves made outside Ikemen Reader)
         if self._update_helper is not None:
             try:                          # Restart Now: the helper waits for us to end, then installs + reopens
@@ -15006,9 +15161,6 @@ class MainWindow(KeepsTitleBar, TaskOwner, QMainWindow):
                 updater.install_on_exit(self._update_folder(), self._update_ready, restart=False)
             except (OSError, ValueError):
                 pass
-        server = getattr(self, "instance_server", None)
-        if server is not None:
-            server.close()                # (a new start now waits for this copy to end, or offers to end it)
         e.accept()                        # other background work: see wait_for_tasks() in main()
 
 
@@ -15234,8 +15386,22 @@ def hand_over_when_ready(seconds: float = 8.0) -> bool:
     while time.monotonic() < end:
         if hand_over_to_running_copy():
             return True
+        if closing_copy_running():
+            return False                            # (it's closing, not starting: wait for it to end instead)
         time.sleep(0.2)
     return False
+
+
+def closing_copy_running() -> bool:
+    """closing.txt names another copy of ours that is still running (it's on its way out)."""
+    try:
+        pid = int(_closing_file().read_text(encoding="utf-8").strip())
+    except (OSError, ValueError):
+        return False
+    try:
+        return pid != os.getpid() and any(p.pid == pid for p in other_copies())
+    except Exception:  # noqa: BLE001
+        return False
 
 
 def other_copies() -> list:
@@ -15269,6 +15435,9 @@ def take_over_from_stuck_copy() -> bool:
         stuck = []
     if not stuck:
         return True                                 # (it ended meanwhile)
+    stuck = wait_for_closing_copy(stuck)            # (only closing, not stuck: just wait for it)
+    if not stuck:
+        return True
     alive = lambda: [p for p in stuck if p.is_running()]
     how = message(None, tr("instance.stuck"), tr("instance.stuck_title"),
                   [("cancel", tr("game.cancel")), ("end", tr("instance.end"))], dismiss="cancel",
@@ -15335,6 +15504,7 @@ def main() -> None:
         updater.confirm_started()               # (an update's restart: this version works)
         return                                  # already open (or opening): that window came to the front instead
     install_error_net()
+    themes.STRICT = True                        # (the real cloud folder: never rebuilt while Google Drive lost it)
     install_menu_lines(app)
     _install_stall_log()
     _install_frame_log()
@@ -15380,12 +15550,71 @@ def main() -> None:
     w.show()
     QTimer.singleShot(1500, updater.confirm_started)   # (an update's restart: opened properly, keep it)
     code = app.exec()
-    if w.checker is not None and w.checker.isRunning() and not w.checker.wait(3000):
-        os._exit(code)           # still uploading a big save folder: stop cleanly (it carries on next time)
-    if not wait_for_tasks(3):
-        os._exit(code)           # a slow download is still going: leave without waiting for it
+    if w.checker is not None and w.checker.isRunning():
+        w.checker.wait(3000)     # still uploading a big save folder: stop cleanly (it carries on next time)
+    wait_for_tasks(3)            # a slow download may still be going: leave without waiting longer for it
                                  # (everything we write is swapped in whole, so stopping is safe)
-    sys.exit(code)
+    end_now(code)
+
+
+def end_now(code: int) -> None:
+    """Leave without Python's clean-up. Everything is written by now (settings, notes, saves: each swapped in
+    whole); what's left is Python taking apart thousands of Qt objects one by one, which once hung inside Qt itself
+    (exit.log, 2026-11-13: the window thread in Qt code, nothing of ours running) until the 20 s guard ended it -
+    and a start in those seconds found a copy that wouldn't answer."""
+    try:
+        import atexit
+        atexit._run_exitfuncs()                    # (our own end-of-program steps, e.g. a debug log's last lines)
+    except Exception:  # noqa: BLE001
+        pass
+    for f in (sys.stdout, sys.stderr, *_CRASH_LOG):
+        try:
+            if f is not None:
+                f.flush()
+        except (OSError, ValueError):
+            pass
+    clear_closing()
+    os._exit(code)
+
+
+def _closing_file() -> Path:
+    return default_app_dir() / "closing.txt"
+
+
+def mark_closing() -> None:
+    """This copy is closing (its pid in closing.txt in the program's data folder): a start meanwhile waits for it to end
+    (at most EXIT_GUARD_S) instead of asking about a copy that "isn't responding"."""
+    try:
+        _closing_file().write_text(str(os.getpid()), encoding="utf-8")
+    except OSError:
+        pass
+
+
+def clear_closing() -> None:
+    try:
+        f = _closing_file()
+        if f.read_text(encoding="utf-8").strip() == str(os.getpid()):
+            f.unlink()
+    except (OSError, ValueError):
+        pass
+
+
+def wait_for_closing_copy(stuck: list) -> list:
+    """If the copy holding the lock is one that's closing (closing.txt names it), wait for it to end - silently, up
+    to EXIT_GUARD_S + 5 s (its own guard ends it by then). Returns the copies still running."""
+    import psutil
+    try:
+        pid = int(_closing_file().read_text(encoding="utf-8").strip())
+    except (OSError, ValueError):
+        return stuck
+    closing = [p for p in stuck if p.pid == pid]
+    if not closing:
+        return stuck
+    try:
+        psutil.wait_procs(closing, timeout=EXIT_GUARD_S + 5)
+    except Exception:  # noqa: BLE001
+        pass
+    return [p for p in stuck if p.is_running()]
 
 
 _CRASH_LOG: list = []              # crash.log, open for the program's whole life (see note_crashes)
@@ -15405,7 +15634,31 @@ def note_crashes() -> None:
         pass
 
 
+LOG_LIMIT = 512 * 1024              # a log file bigger than this is cut to its newest half at start
+
+
+def trim_logs() -> None:
+    """The program's logs (*.log in its data folder) only ever grow: past LOG_LIMIT, keep the newest half."""
+    try:
+        logs = list(default_app_dir().glob("*.log"))
+    except OSError:
+        return
+    for f in logs:
+        try:
+            if f.stat().st_size > LOG_LIMIT:
+                with open(f, "rb") as h:
+                    h.seek(-LOG_LIMIT // 2, os.SEEK_END)
+                    tail = h.read()
+                cut = tail.find(b"\n")
+                tmp = f.with_name(f.name + ".tmp")
+                tmp.write_bytes(tail[cut + 1:] if cut >= 0 else tail)
+                os.replace(tmp, f)
+        except OSError:
+            pass
+
+
 if __name__ == "__main__":
+    trim_logs()
     note_crashes()
     try:
         main()
